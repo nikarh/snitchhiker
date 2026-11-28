@@ -23,11 +23,18 @@ pub enum Request {
         before: i64,
         query: String,
     },
+    /// A prompt's answer: a rule from the suggestion chosen, or from `conditions` when given (unless once).
     Answer {
         id: u64,
         action: v1::Action,
         duration: v1::Duration,
         suggestion: u32,
+        conditions: Option<v1::Conditions>,
+    },
+    /// More time for a prompt, while someone chooses.
+    ExtendPrompt {
+        id: u64,
+        until_ms: u64,
     },
     SetRuleEnabled {
         id: u64,
@@ -329,6 +336,11 @@ fn serve_requests(
                 let _ = updates.send_blocking(update);
             }
             Ok(None) => {}
+            // A prompt answered (or timed out) meanwhile needs no more time: nothing to say.
+            Err(ClientError::Remote {
+                code: v1::ErrorCode::NotFound,
+                ..
+            }) if matches!(request, Request::ExtendPrompt { .. }) => {}
             Err(ClientError::Remote { message, .. }) => {
                 let _ = updates.send_blocking(failed(message));
             }
@@ -377,6 +389,32 @@ fn blocklist_method(request: &Request) -> v1::request::Method {
     }
 }
 
+/// A prompt's answer, or more time for it.
+fn prompt_method(request: &Request) -> v1::request::Method {
+    use v1::request::Method;
+    match request {
+        Request::ExtendPrompt { id, until_ms } => Method::ExtendPrompt(v1::ExtendPrompt {
+            id: *id,
+            until_ms: *until_ms,
+        }),
+        Request::Answer {
+            id,
+            action,
+            duration,
+            suggestion,
+            conditions,
+        } => Method::AnswerPrompt(v1::AnswerPrompt {
+            id: *id,
+            action: (*action).into(),
+            duration: (*duration).into(),
+            suggestion: *suggestion,
+            conditions: conditions.clone(),
+            folder: None,
+        }),
+        _ => Method::ListPrompts(v1::ListPrompts {}),
+    }
+}
+
 fn method(request: &Request) -> v1::request::Method {
     use v1::request::Method;
     match request {
@@ -389,19 +427,7 @@ fn method(request: &Request) -> v1::request::Method {
             columnar: true,
             query: query.clone(),
         }),
-        Request::Answer {
-            id,
-            action,
-            duration,
-            suggestion,
-        } => Method::AnswerPrompt(v1::AnswerPrompt {
-            id: *id,
-            action: (*action).into(),
-            duration: (*duration).into(),
-            suggestion: *suggestion,
-            conditions: None,
-            folder: None,
-        }),
+        Request::Answer { .. } | Request::ExtendPrompt { .. } => prompt_method(request),
         Request::SetRuleEnabled { id, enabled } => Method::SetRuleEnabled(v1::SetRuleEnabled {
             id: *id,
             enabled: *enabled,

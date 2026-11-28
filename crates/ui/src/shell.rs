@@ -11,10 +11,13 @@ use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Input, InputState};
 use gpui_component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
 
+use std::collections::HashSet;
+
 use crate::app::{Activate, App};
 use crate::backend::Target;
 use crate::nodes::{Nodes, RemoteNode};
 use crate::tray::Tray;
+use crate::views::prompt_window::Key;
 
 struct Node {
     name: SharedString,
@@ -46,6 +49,12 @@ pub struct Shell {
     current: usize,
     tray: Tray,
     adding: Option<Adding>,
+    /// The prompt window, while it is open.
+    prompt_window: Option<gpui::WindowHandle<gpui_component::Root>>,
+    /// The prompts the open prompt window has shown, and those it showed when it was closed by hand ("Later"): those
+    /// don't open it again; only a new prompt does.
+    windowed: HashSet<Key>,
+    dismissed: HashSet<Key>,
 }
 
 impl Shell {
@@ -94,6 +103,9 @@ impl Shell {
             current: 0,
             tray,
             adding: None,
+            prompt_window: None,
+            windowed: HashSet::new(),
+            dismissed: HashSet::new(),
         };
         shell.open("This machine".into(), local, None, window, cx);
         for remote in Nodes::load().node {
@@ -127,7 +139,50 @@ impl Shell {
             cx.notify();
         })
         .detach();
+        let model = app.read(cx).source(name.clone()).model;
+        cx.observe(&model, |shell, _, cx| shell.follow_prompts(cx))
+            .detach();
         self.nodes.push(Node { name, app, remote });
+    }
+
+    /// Opens the prompt window when a prompt this client is to be notified of arrives, and notes what the window
+    /// shows while it is open.
+    fn follow_prompts(&mut self, cx: &mut Context<Self>) {
+        let mut waiting: Vec<(Key, bool)> = Vec::new();
+        for (index, node) in self.nodes.iter().enumerate() {
+            let source = node.app.read(cx).source(node.name.clone());
+            for (id, prompt) in &source.model.read(cx).prompts {
+                waiting.push(((index, *id), prompt.notify));
+            }
+        }
+        // Closed (by hand, or by itself when nothing waited): what it showed isn't shown again.
+        if let Some(handle) = self.prompt_window
+            && handle.update(cx, |_, _, _| ()).is_err()
+        {
+            self.prompt_window = None;
+            self.dismissed.extend(self.windowed.drain());
+        }
+        self.dismissed
+            .retain(|key| waiting.iter().any(|(k, _)| k == key));
+        if self.prompt_window.is_some() {
+            self.windowed.extend(waiting.iter().map(|(k, _)| *k));
+            return;
+        }
+        let new = waiting
+            .iter()
+            .any(|(key, notify)| *notify && !self.dismissed.contains(key));
+        if !new {
+            return;
+        }
+        let sources = self
+            .nodes
+            .iter()
+            .map(|node| node.app.read(cx).source(node.name.clone()))
+            .collect();
+        self.prompt_window = crate::views::prompt_window::open(sources, cx);
+        if self.prompt_window.is_some() {
+            self.windowed = waiting.into_iter().map(|(k, _)| k).collect();
+        }
     }
 
     fn start_adding(&mut self, window: &mut Window, cx: &mut Context<Self>) {

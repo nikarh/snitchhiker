@@ -78,6 +78,8 @@ pub fn start(
 pub fn text(prompt: &v1::Prompt) -> (String, String) {
     let program = if prompt.exe.is_empty() {
         "An unknown program"
+    } else if !prompt.name.is_empty() {
+        &prompt.name
     } else {
         prompt.exe.rsplit('/').next().unwrap_or(&prompt.exe)
     };
@@ -242,6 +244,7 @@ async fn run(
                     action,
                     duration: v1::Duration::Once,
                     suggestion: 0,
+                    conditions: None,
                 };
                 match action.as_str() {
                     ALLOW => {

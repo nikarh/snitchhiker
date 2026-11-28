@@ -293,6 +293,15 @@ impl App {
         .detach();
     }
 
+    /// The node's model and where its requests go: for the prompt window.
+    pub fn source(&self, name: gpui::SharedString) -> crate::views::prompt_window::Source {
+        crate::views::prompt_window::Source {
+            name,
+            model: self.model.clone(),
+            requests: self.requests.clone(),
+        }
+    }
+
     /// How many prompts wait on this node.
     pub fn waiting(&self, cx: &gpui::App) -> usize {
         self.model.read(cx).prompts.len()

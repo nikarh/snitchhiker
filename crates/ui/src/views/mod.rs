@@ -1,6 +1,7 @@
 //! The app's pages.
 
 pub mod alerts;
+pub mod ask;
 pub mod blocklists;
 pub mod connections;
 pub mod devices;
@@ -13,6 +14,7 @@ pub mod history;
 pub mod import;
 pub mod lint;
 pub mod live;
+pub mod prompt_window;
 pub mod prompts;
 pub mod proposals;
 pub mod query;

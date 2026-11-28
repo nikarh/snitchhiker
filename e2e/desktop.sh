@@ -22,7 +22,7 @@ ui() {
 pass() { echo "ok    desktop/$1"; }
 fail() { echo "FAIL  desktop/$1: $2"; echo "$3" | sed 's/^/      /'; failed=1; }
 
-# 1. A prompt answered in the app: Allow on its card leaves a rule in the program's folder.
+# 1. A prompt answered in the app: Allow rule on its card (on the Prompts page) leaves a rule in the program's folder.
 ui "${shots}/prompt" '
 pkill -x curl || true
 for id in $(snitchhiker rules | awk "\$1 ~ /^[0-9]+\$/ {print \$1}"); do snitchhiker rules rm "$id" >/dev/null; done
@@ -35,14 +35,44 @@ shot asked
 # focused window the keyboard focus.
 session wtype -k Shift_L -s 5000 -k Shift_L &
 sleep 2
-click 271 432
+click 285 277
 sleep 2
 { snitchhiker rules; snitchhiker events --limit 5; } > /tmp/desktop-result.txt' "${ask}" >/dev/null 2>&1
 out=$(result)
-if grep -q "Apps/curl/curl → 198.51.100.7:443" <<<"${out}" && grep -q "allow  uid 1001   /usr/bin/curl -> 198.51.100.7:443" <<<"${out}"; then
+if grep -q "Apps/curl/curl → 198.51.100.7:443 as mallory" <<<"${out}" && grep -q "allow  uid 1001   /usr/bin/curl -> 198.51.100.7:443" <<<"${out}"; then
   pass prompt-answered-in-the-app
 else
   fail prompt-answered-in-the-app "the answer didn't leave the rule, or the connection wasn't allowed" "${out}"
+fi
+
+# 1b. The prompt window: it opens by itself (an overlay in the bottom corner); a click on the port widens the rule to
+# any port, and Allow rule leaves that rule. Two versions of a program are one prompt, and the rule covers both.
+ui "${shots}/prompt-window" '
+pkill -x curl || true
+for id in $(snitchhiker rules | awk "\$1 ~ /^[0-9]+\$/ {print \$1}"); do snitchhiker rules rm "$id" >/dev/null; done
+for id in $(snitchhiker folders | awk "\$1 ~ /^[0-9]+\$/ {print \$1}"); do snitchhiker folders rm "$id" >/dev/null 2>&1 || true; done
+install -d /opt/tool/versions
+cp /usr/bin/curl /opt/tool/versions/1.0.0
+cp /usr/bin/curl /opt/tool/versions/1.0.1
+runuser -u mallory -- /opt/tool/versions/1.0.0 -s -m 20 http://198.51.100.7:443 >/dev/null 2>&1 &
+sleep 1
+runuser -u mallory -- /opt/tool/versions/1.0.1 -s -m 20 http://198.51.100.7:443 >/dev/null 2>&1 &
+sleep 2
+shot window
+session wtype -k Shift_L -s 6000 -k Shift_L &
+sleep 1
+click 1030 576
+sleep 1
+click 730 617
+sleep 2
+shot answered
+{ snitchhiker prompts; snitchhiker rules; snitchhiker events --limit 5; } > /tmp/desktop-result.txt' "${ask}" >/dev/null 2>&1
+out=$(result)
+if grep -q "Apps/tool/tool → 198.51.100.7, any port as mallory" <<<"${out}" \
+  && [ "$(grep -c "allow  uid 1001   /opt/tool/versions/1.0.[01] -> 198.51.100.7:443" <<<"${out}")" -ge 2 ]; then
+  pass prompt-window-widens-and-answers
+else
+  fail prompt-window-widens-and-answers "the window's answer didn't leave the widened rule for both versions" "${out}"
 fi
 
 # 2. A rule edited in the app: Edit, Deny, Save.
