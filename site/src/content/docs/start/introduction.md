@@ -33,7 +33,7 @@ The **command line**, `snitchhiker`, is a client of the daemon. It talks to it o
 | Host names | Learned from the DNS answers each process receives, so rules can name hosts. |
 | Rules | Folders, three tiers, conditions on the program, its arguments and ancestors, the user, host names, networks, ports and protocol. Root's rule files in `rules.d` for provisioning. |
 | Monitor and learn | Record what a machine does without blocking anything, then turn it into rules to review. |
-| Prompts | Unmatched connections held while a client is asked. The desktop app opens a prompt window with a countdown and the rule as fields, narrowest first, each widened by a click; one click leaves a rule for this program, host, port and user. Answered there, in the Android app (from the notification too) or on the command line. |
+| Prompts | Unmatched connections held while a client is asked. The desktop app opens a prompt window with a countdown and the rule as four fields (program, destination, port, user), each a menu from narrowest to broadest; one click leaves a rule for this program, host, port and user. Answered there, in the Android app (from the notification too) or on the command line. |
 | History | Every decision, with the bytes each connection sent and received; the Explorer groups it by program, host, port, user or container. |
 | Containers and VMs | Docker, Podman (rootful and rootless), LXC, nspawn, libvirt and QEMU VMs and named network namespaces, decided by their names, images and Compose services. |
 | Desktop app | Prompts, rules by folder, history, the Explorer, connections, the system firewall, alerts, agents' proposals and paired devices, for this machine and remote nodes. |

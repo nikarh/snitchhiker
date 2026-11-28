@@ -11,25 +11,33 @@ The desktop app and the [Android app](/install/android/) are the usual ways to a
 
 ## In the desktop app
 
-![Two versions of claude waiting as one prompt: on the Prompts page, and in the prompt window in the corner, its countdown held while it is used](../../../assets/screenshots/prompts-light.png)
+![Two versions of claude waiting as one prompt, in the prompt window with its Program menu open: every version, this file only, or any program](../../../assets/screenshots/prompts-light.png)
 
-A prompt opens the **prompt window**, whether or not the app's main window is open: on a Wayland compositor with layer shell (sway, Hyprland, KDE) it sits in the bottom corner above other windows, clear of notifications; elsewhere it is a small window of its own, `app_id` `snitchhiker-prompt` for window rules. It doesn't take the keyboard by itself. The prompts of every node wait in it one after another (*1 of 3*); *Later* closes it until a new prompt comes, and the prompts stay on the **Prompts** page, which shows the same cards. A prompt is also a desktop notification (*Allow once*, *Deny*, or a click to open the app) and a count on the tray icon.
+A prompt opens the **prompt window**, whether or not the app's main window is open. It is an ordinary window, placed and sized by your window manager like any other, with the `app_id` `snitchhiker-prompt` for its rules; what doesn't fit scrolls. A tiling window manager puts it in its layout unless told to float it; with sway:
 
-The card shows who connects where and how long is left to answer, and the rule to leave as a row of fields, each as narrow as it can be:
+```text
+for_window [app_id="snitchhiker-prompt"] floating enable
+# optional: don't let it take the keyboard as it opens
+no_focus [app_id="snitchhiker-prompt"]
+```
 
-| Field | A click widens it to |
+The prompts of every node wait in it one after another (*1 of 3*). *Later* (or closing it) puts it away until a new prompt comes; **Prompts** in the app's sidebar, which counts the prompts waiting, opens it again, as do the tray icon, the sign above the app's pages and a prompt's notification (*Allow once*, *Deny*, or a click to open it).
+
+A prompt shows who connects where and how long is left to answer, and the rule to leave as four fields, each a menu of its choices from narrowest to broadest, the narrowest chosen:
+
+| Field | Choices |
 | --- | --- |
-| the program, every version (`claude, any version`) | this file only, then any program |
-| the host (`api.example.com`) | its domain (`*.example.com`), the address, its /24 (or /64), anywhere |
-| the port | any port |
-| the user (`as ada`) | any user |
+| Program | every version (`claude, any version`), this file only, any program |
+| To | the host (`api.example.com`), its domain (`*.example.com`), the address, its /24 (or /64), anywhere |
+| Port | this port, any port |
+| User | this user (`as ada`), any user |
 
-So the narrowest rule takes one click, and each widening one more; a rule naming neither a program nor a destination can't be made from a prompt. A container's or a VM's prompt offers its suggestions as a list instead. Then:
+So the narrowest rule takes no choosing at all; a rule naming neither a program nor a destination can't be made from a prompt. A container's or a VM's prompt offers its suggestions as a list instead. Then:
 
-- *Allow rule* (`a`) and *Deny rule* (`d`) leave the rule, for the duration chosen (forever unless changed);
-- *Allow once* (`o`) and *Reject once* (`r`) decide only the connections waiting.
+- *Allow rule* (Alt+A) and *Deny rule* (Alt+D) leave the rule, for the duration chosen (forever unless changed);
+- *Allow once* (Alt+O) and *Reject once* (Alt+R) decide only the connections waiting.
 
-While the pointer is over a card, or it is clicked, its countdown holds: the app asks the node for more time (up to 10 minutes after the prompt opened), so a careful choice isn't cut short. The buttons and keys arm only after a moment, and only in the focused window, so a key or click meant for another window can't answer a prompt that just appeared.
+While the pointer is over a prompt, or it is clicked, its countdown holds: the app asks the node for more time (up to 10 minutes after the prompt opened), so a careful choice isn't cut short. The buttons and keys arm only after a moment, and only in the focused window, and the keys need Alt: a window manager may give the window the keyboard as it opens, and text typed for another window must not answer it.
 
 If the node enforces but `no_match` isn't `ask`, no prompt ever appears and what no rule decides is dropped (or allowed) silently: the app says so above every page and offers to ask instead.
 

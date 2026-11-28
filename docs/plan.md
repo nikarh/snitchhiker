@@ -958,17 +958,21 @@ The prompt shows the generalised pattern next to the literal path with a toggle:
 - **Batch mode.** A "pending" list where several prompts can be answered at once (useful after a fresh install, or
   on the phone).
 
-**The desktop prompt window.** A prompt opens a small window of its own, with or without the main window: on a
-Wayland compositor with layer shell an overlay in the bottom corner, above other windows, otherwise a small window
-(`app_id` `snitchhiker-prompt`). It never takes the keyboard by itself. The prompts of every node queue in it
-("1 of 3"); "Later" closes it until a new prompt comes. Each prompt shows a countdown, and:
+**The desktop prompt window.** A prompt opens a window of its own, with or without the main window: an ordinary
+window, placed and sized by the window manager (`app_id` `snitchhiker-prompt`, for its rules: tiling ones are told
+to float it), its content scrolling when it doesn't fit; the app never guesses where screens are. It doesn't ask for
+the keyboard. The prompts of every node queue in it ("1 of 3"); "Later" closes it until a new prompt comes, and
+Prompts in the sidebar (with the count), the tray, the sign above the pages and notifications open it again. There
+is no Prompts page: the window is where prompts are answered. Remote devices' requests for approval are on the
+Devices page. Each prompt shows a countdown, and:
 
-- **The rule as a row of fields**, each as narrow as it can be: the program (every version → this file → any
-  program), the destination (host → `*.domain` → address → /24 → anywhere), the port (this → any), the user (this →
-  any). A click widens a field a step, so a narrow rule takes one click and each widening one more. A rule naming
-  neither a program nor a destination can't be made from a prompt. Containers and VMs keep the suggestion ladder.
+- **The rule as four fields** (Program, To, Port, User), each a menu of its choices from narrowest to broadest, the
+  narrowest chosen: the program (every version, this file, any program), the destination (host, `*.domain`,
+  address, /24, anywhere), the port (this, any), the user (this, any). A rule naming neither a program nor a
+  destination can't be made from a prompt. Containers and VMs keep the suggestion ladder.
 - **Four answers:** Allow rule, Deny rule (for the duration chosen, forever by default), Allow once, Reject once;
-  keys `a`, `d`, `o`, `r` once armed.
+  Alt+A, Alt+D, Alt+O, Alt+R once armed (with Alt: a window manager may give the window the keyboard as it
+  opens, and text typed for another window must not answer).
 - **The countdown holds** while the pointer is over the prompt or it is clicked: the app asks for more time, so a
   careful choice is never cut short.
 - While the node enforces but doesn't ask about unmatched connections, the app says so and offers to ask instead.
@@ -2339,9 +2343,10 @@ Early because the user's own coding agents benefit immediately. It needs the pro
         after what they are (`claude`, not `2.1.332`) in prompts, rule names and `Apps/` folders.
   - [x] Waiting prompts settled when the rules change to decide them (they waited for the timeout, and were denied).
   - [x] The narrowest suggestion limited to the user; `ExtendPrompt` within a limit.
-  - [x] The desktop prompt window: layer-shell overlay or small window, queue across nodes, countdown that holds
-        while used, the rule as fields widened by a click, four answers with keys
-        ([§6.6](#66-prompts-and-rule-suggestions)); the Prompts page shows the same cards.
+  - [x] The desktop prompt window: an ordinary window the window manager places, queue across nodes, countdown that
+        holds while used, the rule as four menus of choices, four answers with Alt keys
+        ([§6.6](#66-prompts-and-rule-suggestions)); the Prompts page gone (the sidebar entry opens the window),
+        approvals on the Devices page.
   - [x] A warning while the node enforces without asking about unmatched connections.
   - [x] The Rules page drawn cheaply: the folder tree worked out when the rules change and virtualized, rows copy
         nothing, the folder order and paths no longer quadratic in the folders.
