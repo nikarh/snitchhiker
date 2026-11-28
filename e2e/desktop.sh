@@ -250,7 +250,8 @@ sleep 2
 shot proposals
 session wtype -k Shift_L -s 5000 -k Shift_L &
 sleep 2
-click 277 468
+# Below the banner that says unmatched connections are denied without asking.
+click 277 505
 sleep 4
 shot approved
 { cat /tmp/agent.out; snitchhiker rules; } > /tmp/desktop-result.txt

@@ -145,6 +145,7 @@ impl App {
         let own_requests = requests.clone();
         for request in [
             Request::Status,
+            Request::Policy,
             Request::Rules,
             Request::Changes,
             Request::Alerts,
@@ -633,6 +634,46 @@ impl App {
         column.into_any_element()
     }
 
+    /// What says that connections no rule decides are decided without asking, while the node enforces: no prompt
+    /// ever appears then, and what is dropped goes unnoticed.
+    fn unasked(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        use snitchhiker_proto::v1;
+        let policy = self.model.read(cx).policy.as_ref()?;
+        if policy.mode() != v1::Mode::Enforce || policy.no_match() == v1::Policy::Ask {
+            return None;
+        }
+        let what = match policy.no_match() {
+            v1::Policy::Allow => "allowed",
+            v1::Policy::Reject => "rejected",
+            _ => "denied",
+        };
+        let requests = self.requests.clone();
+        Some(
+            h_flex()
+                .flex_none()
+                .gap_3()
+                .px_4()
+                .py_2()
+                .bg(cx.theme().warning)
+                .text_color(cx.theme().warning_foreground)
+                .child(div().flex_1().min_w_0().child(format!(
+                    "Connections no rule decides are {what} without asking: no prompt appears for them."
+                )))
+                .child(
+                    Button::new("ask-unmatched")
+                        .small()
+                        .label("Ask instead")
+                        .on_click(move |_, _, _| {
+                            let _ = requests.send(Request::SetPolicy(v1::SetPolicy {
+                                no_match: Some(v1::Policy::Ask.into()),
+                                ..v1::SetPolicy::default()
+                            }));
+                        }),
+                )
+                .into_any_element(),
+        )
+    }
+
     /// The first prompt waiting, on every page but the prompts': it goes there.
     fn sign(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let prompts = &self.model.read(cx).prompts;
@@ -761,6 +802,7 @@ impl Render for App {
                                     }),
                             )
                     }))
+                    .children((!viewer).then(|| self.unasked(cx)).flatten())
                     .when(viewer, |this| {
                         this.child(
                             div()
