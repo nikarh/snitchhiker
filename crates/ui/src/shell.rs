@@ -13,7 +13,7 @@ use gpui_component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v
 
 use std::collections::HashSet;
 
-use crate::app::{Activate, App};
+use crate::app::{Activate, App, OpenPrompts};
 use crate::backend::Target;
 use crate::nodes::{Nodes, RemoteNode};
 use crate::tray::Tray;
@@ -75,21 +75,13 @@ impl Shell {
             }
         })
         .detach();
-        // A click on the tray shows the first node with prompts waiting (or the one shown).
+        // A click on the tray shows the prompts waiting, in their window; with none, the app.
         cx.spawn(async move |shell, cx| {
             while clicks.recv().await.is_ok() {
                 let shown = shell.update(cx, |shell: &mut Self, cx| {
-                    let waiting = shell
-                        .nodes
-                        .iter()
-                        .position(|n| n.app.read(cx).waiting(cx) > 0)
-                        .unwrap_or(shell.current);
-                    shell.current = waiting;
-                    shell.adding = None;
-                    if let Some(node) = shell.nodes.get(waiting) {
-                        node.app.update(cx, App::show_prompts);
+                    if !shell.open_prompts(cx) {
+                        cx.activate(true);
                     }
-                    cx.activate(true);
                     cx.notify();
                 });
                 if shown.is_err() {
@@ -139,10 +131,53 @@ impl Shell {
             cx.notify();
         })
         .detach();
+        cx.subscribe(&app, |shell, _, _: &OpenPrompts, cx| {
+            shell.open_prompts(cx);
+        })
+        .detach();
         let model = app.read(cx).source(name.clone()).model;
         cx.observe(&model, |shell, _, cx| shell.follow_prompts(cx))
             .detach();
         self.nodes.push(Node { name, app, remote });
+    }
+
+    /// Shows the prompt window when asked to (Prompts in the rail, the tray, a notification): opened again even for
+    /// prompts it was closed on, or raised. Whether any prompt waits to be shown.
+    fn open_prompts(&mut self, cx: &mut Context<Self>) -> bool {
+        let waiting: Vec<Key> = self
+            .nodes
+            .iter()
+            .enumerate()
+            .flat_map(|(index, node)| {
+                let model = node.app.read(cx).source(node.name.clone()).model;
+                model
+                    .read(cx)
+                    .prompts
+                    .keys()
+                    .map(|id| (index, *id))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        if waiting.is_empty() {
+            return false;
+        }
+        if let Some(handle) = self.prompt_window
+            && handle
+                .update(cx, |_, window, _| window.activate_window())
+                .is_ok()
+        {
+            return true;
+        }
+        self.prompt_window = None;
+        self.dismissed.clear();
+        let sources = self
+            .nodes
+            .iter()
+            .map(|node| node.app.read(cx).source(node.name.clone()))
+            .collect();
+        self.prompt_window = crate::views::prompt_window::open(sources, cx);
+        self.windowed = waiting.into_iter().collect();
+        true
     }
 
     /// Opens the prompt window when a prompt this client is to be notified of arrives, and notes what the window

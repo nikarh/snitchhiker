@@ -296,6 +296,8 @@ pub enum Changed {
     RulesOnNode,
     /// The prompts are to be shown.
     ShowPrompts,
+    /// A paired device asks for an approval: the Devices page is to be shown, where it is approved.
+    ShowApprovals,
     Connections,
     /// The alerts are to be shown.
     ShowAlerts,
@@ -387,7 +389,7 @@ impl Model {
             }
             Update::Approval(approval) => {
                 self.approvals.insert(approval.id, approval);
-                Changed::ShowPrompts
+                Changed::ShowApprovals
             }
             Update::ApprovalResolved(id) => {
                 self.approvals.remove(&id);

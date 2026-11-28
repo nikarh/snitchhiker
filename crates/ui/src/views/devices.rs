@@ -239,14 +239,53 @@ impl Devices {
     }
 }
 
+impl Devices {
+    /// A paired device's request for a dangerous action, waiting for an approval here: approving asks for an
+    /// administrator's password.
+    fn approval(&self, approval: &v1::Approval, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let theme = cx.theme().clone();
+        let id = approval.id;
+        let decide = |label: &'static str, approve: bool, requests: mpsc::Sender<Request>| {
+            Button::new(SharedString::from(format!("{label}-approval-{id}")))
+                .label(label)
+                .on_click(move |_, _, _| {
+                    let _ = requests.send(Request::DecideApproval { id, approve });
+                })
+        };
+        v_flex()
+            .gap_2()
+            .p_4()
+            .border_1()
+            .border_color(theme.warning)
+            .rounded_md()
+            .child(div().text_lg().child(format!("{} asks", approval.device)))
+            .child(div().child(format!("to {}.", approval.action)))
+            .child(div().text_sm().text_color(theme.muted_foreground).child(format!(
+                "A paired device ({}), over the network. Approving asks for an administrator's password.",
+                approval.fingerprint
+            )))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(decide("Approve", true, self.requests.clone()).primary())
+                    .child(decide("Deny", false, self.requests.clone())),
+            )
+            .into_any_element()
+    }
+}
+
 impl Render for Devices {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let approvals: Vec<v1::Approval> =
+            self.model.read(cx).approvals.values().cloned().collect();
+        let approvals: Vec<gpui::AnyElement> =
+            approvals.iter().map(|a| self.approval(a, cx)).collect();
         let model = self.model.read(cx);
         let theme = cx.theme().clone();
         let list = model.devices.clone();
         let pairing = model.pairing.clone();
         let requests = self.requests.clone();
-        let mut page = v_flex().gap_3().p_4();
+        let mut page = v_flex().gap_3().p_4().children(approvals);
         match &list {
             None => page = page.child(div().text_color(theme.muted_foreground).child("Loading…")),
             Some(list) if !list.remote => {

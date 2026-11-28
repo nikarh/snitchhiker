@@ -21,7 +21,6 @@ use crate::views::events::{self, EventsPage, EventsTable};
 use crate::views::explain;
 use crate::views::explorer::Explorer;
 use crate::views::history::History;
-use crate::views::prompts::Prompts;
 use crate::views::rail;
 use crate::views::rules::{RulesPage, RulesTable};
 use crate::views::settings::Settings;
@@ -53,10 +52,15 @@ pub struct Activate;
 
 impl gpui::EventEmitter<Activate> for App {}
 
+/// Emitted when the prompts are to be shown: the prompt window opened, or raised (Prompts in the rail, the sign
+/// above the pages, a notification).
+pub struct OpenPrompts;
+
+impl gpui::EventEmitter<OpenPrompts> for App {}
+
 pub struct App {
     model: Entity<Model>,
     page: Page,
-    prompts: Entity<Prompts>,
     proposals: Entity<crate::views::proposals::Proposals>,
     events: Entity<TableState<EventsTable>>,
     events_page: Entity<EventsPage>,
@@ -92,7 +96,6 @@ impl App {
         let prefs = crate::prefs::Prefs::load();
         cx.set_global(prefs.clone());
         let model = cx.new(|_| Model::default());
-        let prompts = cx.new(|cx| Prompts::new(model.clone(), requests.clone(), cx));
         let proposals = cx
             .new(|cx| crate::views::proposals::Proposals::new(model.clone(), requests.clone(), cx));
         let events = cx.new(|cx| {
@@ -162,7 +165,6 @@ impl App {
         Self {
             model,
             page: Page::Events,
-            prompts,
             proposals,
             events,
             events_page,
@@ -248,11 +250,10 @@ impl App {
                             table.delegate_mut().recompute(cx);
                             cx.notify();
                         }),
-                        Changed::Prompts if !app.model.read(cx).prompts.is_empty() => {
-                            app.page = Page::Prompts;
-                        }
-                        Changed::ShowPrompts => {
-                            app.page = Page::Prompts;
+                        Changed::ShowPrompts => cx.emit(OpenPrompts),
+                        Changed::ShowApprovals => {
+                            app.page = Page::Devices;
+                            app.devices.read(cx).refresh();
                             cx.emit(Activate);
                             cx.activate(true);
                         }
@@ -308,12 +309,6 @@ impl App {
         self.model.read(cx).prompts.len()
     }
 
-    /// Shows the prompts page.
-    pub fn show_prompts(&mut self, cx: &mut Context<Self>) {
-        self.page = Page::Prompts;
-        cx.notify();
-    }
-
     /// A double-click on an event says why it was decided so, as its info button does.
     fn explain_on_double_click(
         events: &Entity<TableState<EventsTable>>,
@@ -332,6 +327,11 @@ impl App {
 
     /// Shows `page`, asking the node for what it lists afresh.
     fn go(&mut self, page: Page, cx: &mut Context<Self>) {
+        // The prompts are answered in their window, not on a page.
+        if page == Page::Prompts {
+            cx.emit(OpenPrompts);
+            return;
+        }
         self.page = page;
         match page {
             Page::Explorer => self.explorer.read(cx).query(),
@@ -358,7 +358,7 @@ impl App {
 impl App {
     /// The name of the page shown, as the rail has it.
     fn title(&self) -> &'static str {
-        Self::places(0, 0, 0)
+        Self::places(0, 0, 0, 0)
             .into_iter()
             .flatten()
             .find(|(page, ..)| *page == self.page)
@@ -368,9 +368,8 @@ impl App {
     /// The page shown.
     fn page(&self) -> AnyElement {
         match self.page {
-            Page::Prompts => self.prompts.clone().into_any_element(),
             Page::Proposals => self.proposals.clone().into_any_element(),
-            Page::Events => self.events_page.clone().into_any_element(),
+            Page::Events | Page::Prompts => self.events_page.clone().into_any_element(),
             Page::Rules => self.rules_page.clone().into_any_element(),
             Page::History => self.history.clone().into_any_element(),
             Page::Explorer | Page::Containers => self.explorer.clone().into_any_element(),
@@ -498,6 +497,7 @@ impl App {
         waiting: usize,
         proposing: usize,
         open_alerts: usize,
+        approvals: usize,
     ) -> [Vec<(Page, &'static str, gpui_component::Icon, usize)>; 4] {
         [
             vec![
@@ -549,7 +549,7 @@ impl App {
                     Page::Devices,
                     "Devices",
                     gpui_kit_assets::IconName::Smartphone.into(),
-                    0,
+                    approvals,
                 ),
                 (Page::Settings, "Settings", IconName::Settings.into(), 0),
             ],
@@ -576,7 +576,7 @@ impl App {
                 .to_lowercase(),
             (None, None) => "connecting…".to_owned(),
         };
-        let groups = Self::places(waiting, proposing, open_alerts);
+        let groups = Self::places(waiting, proposing, open_alerts, model.approvals.len());
         let theme = cx.theme().clone();
         let mut column = v_flex()
             .id("pages")
@@ -678,9 +678,6 @@ impl App {
     fn sign(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let prompts = &self.model.read(cx).prompts;
         let prompt = prompts.values().next()?;
-        if self.page == Page::Prompts {
-            return None;
-        }
         let (what, detail) = crate::views::prompts::summary(prompt);
         let more = match prompts.len() {
             1 => String::new(),
@@ -697,7 +694,7 @@ impl App {
                 .bg(crate::theme::signal())
                 .text_color(crate::theme::on_signal())
                 .cursor_pointer()
-                .on_click(cx.listener(|app, _, _, cx| app.go(Page::Prompts, cx)))
+                .on_click(cx.listener(|_, _, _, cx| cx.emit(OpenPrompts)))
                 .child(
                     gpui_component::Icon::new(gpui_kit_assets::IconName::ArrowRight)
                         .text_color(crate::theme::on_signal()),
