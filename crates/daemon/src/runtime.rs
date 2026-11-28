@@ -35,6 +35,7 @@ use crate::policy::Effective;
 use crate::process::{HostNamespaces, ProcessCache};
 use crate::prompts::{Broker, Held, Hold, NewPrompt, Pending, PromptKey};
 use crate::store::{Event, Source, Store};
+use snitchhiker_core::engine::OwnedFacts;
 
 /// Events waiting for the writer; beyond this they are dropped (and counted). Allocated up front (128 bytes each):
 /// enough for 300 ms of 50 000 connections a second while the writer commits.
@@ -773,10 +774,15 @@ impl Daemon {
                     .broker
                     .peek(id, |pending| -> Result<(Rule, String), AnswerError> {
                         let (label, spec) = match conditions {
-                            Some(conditions) => (
-                                "Answer to a prompt".to_owned(),
-                                convert::conditions_from(conditions),
-                            ),
+                            Some(conditions) => {
+                                let spec = convert::conditions_from(conditions);
+                                let label = snitchhiker_core::suggest::label(
+                                    &pending.prompt.name,
+                                    &pending.prompt.user,
+                                    &spec,
+                                );
+                                (label, spec)
+                            }
                             None => pending
                                 .suggestions
                                 .get(suggestion)
@@ -793,13 +799,7 @@ impl Daemon {
                                 "the answer's rule has no conditions".to_owned(),
                             ));
                         }
-                        let program = pending
-                            .prompt
-                            .exe
-                            .rsplit('/')
-                            .next()
-                            .unwrap_or_default()
-                            .to_owned();
+                        let program = pending.prompt.name.clone();
                         let rule = Rule {
                             id: 0,
                             folder: None,
@@ -992,7 +992,31 @@ impl Daemon {
             v1::Topic::Rules,
             &v1::notice::Body::RulesChanged(v1::RulesChanged {}),
         );
+        self.settle_prompts();
         Ok(count)
+    }
+
+    /// Decides the prompts the rules decide now (a rule made from another prompt, or by hand), as they say: no one
+    /// is asked what a rule already answers, and they don't wait to time out.
+    fn settle_prompts(&self) {
+        let rules = self.shared.rules.load();
+        let now = now_ms();
+        let settled = self.shared.broker.settle(|facts| {
+            rules
+                .decide(&facts.facts(now))
+                .map(|decision| (decision.action, decision.rule))
+        });
+        for (pending, action, rule) in settled {
+            self.resolve(&pending, action, Source::Rule, Some(rule), "", false);
+        }
+    }
+
+    /// Gives a prompt until `until_ms` to be answered (within the broker's limit) and tells the clients; the prompt as
+    /// it is now, or `None` when it isn't open.
+    pub fn extend_prompt(&self, id: u64, until_ms: u64) -> Option<v1::Prompt> {
+        let prompt = self.shared.broker.extend(id, until_ms, now_ms())?;
+        self.shared.router.changed(&self.shared.hub, &prompt);
+        Some(prompt)
     }
 
     /// Stops, and takes its tables out, unless it stops cleanly (`clean`) with `fail = closed`: then they stay, so
@@ -1729,34 +1753,52 @@ fn hold(shared: &Shared, facts: &Facts<'_>, event: &Event, packet: Held) -> Opti
         .hosts
         .first()
         .map_or_else(|| facts.address.to_string(), ToString::to_string);
+    // The program as a rule from the prompt names it: every version of it is one question.
+    let program = match snitchhiker_core::generalize::executable(facts.exe, facts.home) {
+        snitchhiker_core::pattern::PatternSource::Glob(glob) => format!("glob:{glob}"),
+        snitchhiker_core::pattern::PatternSource::Exact(exact) => exact,
+        snitchhiker_core::pattern::PatternSource::Regex(regex) => format!("re:{regex}"),
+    };
     let key = PromptKey {
-        exe: Arc::clone(&event.exe),
+        program: Arc::from(program.as_str()),
         uid: facts.uid,
         destination,
         port: facts.port,
         protocol: facts.protocol,
         container: event.container.clone(),
     };
-    let opened = shared.broker.hold(key, packet, facts.now_ms, || {
-        let suggestions = snitchhiker_core::suggest::in_context(
-            snitchhiker_core::suggest::suggestions(
-                facts.exe,
-                facts.home,
-                facts.hosts,
-                facts.address,
-                facts.port,
-                facts.protocol,
+    let open = || {
+        let user = crate::process::user_of(facts.uid).unwrap_or_default();
+        let suggestions = snitchhiker_core::suggest::for_user(
+            snitchhiker_core::suggest::in_context(
+                snitchhiker_core::suggest::suggestions(
+                    facts.exe,
+                    facts.home,
+                    facts.hosts,
+                    facts.address,
+                    facts.port,
+                    facts.protocol,
+                ),
+                facts.context,
+                facts.container,
+                facts.vm,
             ),
             facts.context,
-            facts.container,
-            facts.vm,
+            facts.uid,
+            &user,
         );
         NewPrompt {
             prompt: v1::Prompt {
                 exe: facts.exe.to_owned(),
+                program: if facts.exe.is_empty() {
+                    String::new()
+                } else {
+                    program.clone()
+                },
+                name: snitchhiker_core::generalize::name(facts.exe),
                 cmdline: facts.cmdline.to_owned(),
                 uid: facts.uid,
-                user: crate::process::user_of(facts.uid).unwrap_or_default(),
+                user,
                 pid: event.pid,
                 hosts: facts.hosts.iter().map(ToString::to_string).collect(),
                 address: convert::address(facts.address),
@@ -1786,11 +1828,21 @@ fn hold(shared: &Shared, facts: &Facts<'_>, event: &Event, packet: Held) -> Opti
             },
             suggestions,
             event: event.clone(),
+            facts: OwnedFacts::of(facts),
         }
-    });
+    };
+    let opened = shared
+        .broker
+        .hold(key, packet, facts.now_ms, facts.exe, open, || {
+            OwnedFacts::of(facts)
+        });
     match opened {
         Hold::Opened(prompt) => {
             shared.router.opened(&shared.hub, &prompt);
+            Some(prompt.id)
+        }
+        Hold::Grew(prompt) => {
+            shared.router.changed(&shared.hub, &prompt);
             Some(prompt.id)
         }
         Hold::Joined(id) => Some(id),

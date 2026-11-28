@@ -175,6 +175,22 @@ impl Router {
         }
     }
 
+    /// Sends a prompt that changed while it waits (another version of its program joined, it was given more time) to
+    /// those told of it already: no one is woken or notified anew for it.
+    pub fn changed(&self, hub: &Hub, prompt: &v1::Prompt) {
+        let escalated = self
+            .escalated
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(&prompt.id);
+        hub.publish_each(v1::Topic::Prompts, |audience| {
+            Some(v1::notice::Body::Prompt(v1::Prompt {
+                notify: self.notifies(audience, escalated),
+                ..prompt.clone()
+            }))
+        });
+    }
+
     /// Notifies the remote devices (not muted) of a prompt still waiting.
     fn escalate(&self, hub: &Hub, broker: &Broker, id: u64) {
         let Some(prompt) = broker.peek(id, |p| p.prompt.clone()) else {

@@ -137,6 +137,7 @@ message Request {
     PutEnvelope put_envelope = 67;
     DeleteEnvelope delete_envelope = 68;
     ReadOpenSnitch read_open_snitch = 69;
+    ExtendPrompt extend_prompt = 70;
   }
 }
 
@@ -648,6 +649,13 @@ message Prompt {
   bool notify = 18;
   // The container it comes from, when it could be named.
   ContainerIdentity container = 19;
+  // The program as a rule from the prompt names it: its path generalised (`glob:{home}/.local/share/claude/versions/*`),
+  // or exact when there is nothing to generalise. Every executable it matches joins the prompt.
+  string program = 20;
+  // What the program is called (`claude`, not the version its file is named after).
+  string name = 21;
+  // The executables waiting, the first is `exe`: the versions of the program running at once.
+  repeated string exes = 22;
 }
 
 message Suggestion {
@@ -681,6 +689,13 @@ enum Duration {
   DURATION_HOUR = 3;
   DURATION_HALF_DAY = 4;
   DURATION_FOREVER = 5;
+}
+
+// Gives a prompt more time to be answered (while someone is choosing): until `until_ms`, within a limit the daemon
+// keeps (it never shortens it). The prompt is sent again with its new `expires_ms`.
+message ExtendPrompt {
+  uint64 id = 1;
+  uint64 until_ms = 2;
 }
 
 message AnswerPrompt {

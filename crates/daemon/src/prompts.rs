@@ -1,14 +1,21 @@
 //! Prompts: connections no rule decides, held until a client answers or the prompt times out.
 //!
 //! Connections of the same program and user to the same destination, port and protocol join one prompt: one question
-//! for a burst of connections, and for the retransmissions of a held SYN. Different prompts are independent: there
-//! is no "already asking" lock that makes every other connection get a default.
+//! for a burst of connections, and for the retransmissions of a held SYN. "The same program" is the program as a rule
+//! from the prompt names it (its path generalised), so the versions of a program running side by side are one
+//! question. Different prompts are independent: there is no "already asking" lock that makes every other connection
+//! get a default.
+//!
+//! A prompt is settled without an answer when the rules change so that they decide it (a rule made from another
+//! prompt, or by hand): what it holds is decided as the rules say.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use snitchhiker_core::engine::OwnedFacts;
+use snitchhiker_core::rule::{Action, RuleId};
 use snitchhiker_core::suggest::Suggestion;
 use snitchhiker_netfilter::queue::{Verdict, VerdictWriter};
 use snitchhiker_proto::v1;
@@ -21,6 +28,11 @@ use crate::store::Event;
 pub const MAX_PROMPTS: usize = 1024;
 /// Packets one prompt holds at most (retransmissions, a burst of datagrams); the rest are decided the same way.
 pub const MAX_HELD: usize = 64;
+/// How long after it opened a prompt can be given to be answered at most ([`Broker::extend`]): held connections
+/// take queue space, and their programs wait.
+pub const MAX_WAIT: Duration = Duration::from_secs(600);
+/// Executables one prompt holds connections of at most (the versions of a program running at once).
+pub const MAX_EXES: usize = 16;
 
 /// A packet waiting for a prompt's answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,7 +46,8 @@ pub struct Held {
 /// What makes connections the same question.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct PromptKey {
-    pub exe: Arc<str>,
+    /// The program as rules name it: its path generalised.
+    pub program: Arc<str>,
     pub uid: u32,
     /// The host name, or the address when there is none.
     pub destination: String,
@@ -53,6 +66,9 @@ pub struct Pending {
     pub event: Event,
     key: PromptKey,
     packets: Vec<Held>,
+    /// What is known of the connections held, one for each executable: what the rules are asked again when they
+    /// change.
+    facts: Vec<OwnedFacts>,
     expires: Instant,
 }
 
@@ -61,6 +77,7 @@ pub struct NewPrompt {
     pub prompt: v1::Prompt,
     pub suggestions: Vec<Suggestion>,
     pub event: Event,
+    pub facts: OwnedFacts,
 }
 
 #[derive(Default)]
@@ -79,16 +96,14 @@ pub struct Broker {
 }
 
 /// What became of a held packet.
-#[expect(
-    clippy::large_enum_variant,
-    reason = "made once per held packet and matched right away"
-)]
 #[derive(Debug, PartialEq)]
 pub enum Hold {
     /// It opened a prompt (to publish).
     Opened(v1::Prompt),
     /// It joined the open prompt with this id.
     Joined(u64),
+    /// It joined an open prompt as another executable of its program: the prompt as it is now (to publish again).
+    Grew(v1::Prompt),
     /// Too many prompts are open, or this one holds too many packets: not held.
     Full,
 }
@@ -151,12 +166,16 @@ impl Broker {
     }
 
     /// Holds a packet for the prompt of `key`, opening one (with `open`, called only then) if none is open.
+    /// `exe` is the executable connecting, and `facts` what is known of the connection (called only for the first
+    /// connection of each executable).
     pub fn hold(
         &self,
         key: PromptKey,
         packet: Held,
         now_ms: u64,
+        exe: &str,
         open: impl FnOnce() -> NewPrompt,
+        facts: impl FnOnce() -> OwnedFacts,
     ) -> Hold {
         let mut state = self.lock();
         if let Some(pending) = state
@@ -168,9 +187,18 @@ impl Broker {
             if pending.packets.len() >= MAX_HELD {
                 return Hold::Full;
             }
+            let known = pending.facts.iter().any(|f| f.exe == exe);
+            if !known && pending.facts.len() >= MAX_EXES {
+                return Hold::Full;
+            }
             pending.packets.push(packet);
             pending.prompt.waiting = u32::try_from(pending.packets.len()).unwrap_or(u32::MAX);
-            return Hold::Joined(pending.prompt.id);
+            if known {
+                return Hold::Joined(pending.prompt.id);
+            }
+            pending.facts.push(facts());
+            pending.prompt.exes.push(exe.to_owned());
+            return Hold::Grew(pending.prompt.clone());
         }
         if state.pending.len() >= MAX_PROMPTS {
             return Hold::Full;
@@ -180,12 +208,14 @@ impl Broker {
             mut prompt,
             suggestions,
             event,
+            facts,
         } = open();
         let timeout_ms = self.timeout_ms.load(Ordering::Relaxed);
         prompt.id = id;
         prompt.created_ms = now_ms;
         prompt.expires_ms = now_ms.saturating_add(timeout_ms);
         prompt.waiting = 1;
+        prompt.exes = vec![facts.exe.clone()];
         state.by_key.insert(key.clone(), id);
         state.pending.insert(
             id,
@@ -195,6 +225,7 @@ impl Broker {
                 event,
                 key,
                 packets: vec![packet],
+                facts: vec![facts],
                 expires: Instant::now() + Duration::from_millis(timeout_ms),
             },
         );
@@ -228,6 +259,55 @@ impl Broker {
         let pending = state.pending.remove(&id)?;
         state.by_key.remove(&pending.key);
         Some(pending)
+    }
+
+    /// Takes the prompts the rules decide now (`decide` says what they do with a connection): those whose every
+    /// executable they decide, and the same way. With what was decided, and by which rule (the first executable's).
+    pub fn settle(
+        &self,
+        decide: impl Fn(&OwnedFacts) -> Option<(Action, RuleId)>,
+    ) -> Vec<(Pending, Action, RuleId)> {
+        let mut state = self.lock();
+        let decided: Vec<(u64, Action, RuleId)> = state
+            .pending
+            .iter()
+            .filter_map(|(id, pending)| {
+                let mut decisions = pending.facts.iter().map(&decide);
+                let (action, rule) = decisions.next()??;
+                decisions
+                    .all(|d| d.is_some_and(|(other, _)| other == action))
+                    .then_some((*id, action, rule))
+            })
+            .collect();
+        decided
+            .into_iter()
+            .filter_map(|(id, action, rule)| {
+                let pending = state.pending.remove(&id)?;
+                state.by_key.remove(&pending.key);
+                Some((pending, action, rule))
+            })
+            .collect()
+    }
+
+    /// Gives a prompt until `until_ms` (Unix ms) to be answered, never more than [`MAX_WAIT`] after it opened nor
+    /// less than it has: the prompt as it is now, or `None` when it isn't open.
+    pub fn extend(&self, id: u64, until_ms: u64, now_ms: u64) -> Option<v1::Prompt> {
+        let mut state = self.lock();
+        let pending = state.pending.get_mut(&id)?;
+        let limit = pending
+            .prompt
+            .created_ms
+            .saturating_add(u64::try_from(MAX_WAIT.as_millis()).unwrap_or(u64::MAX));
+        let until_ms = until_ms.min(limit).max(pending.prompt.expires_ms);
+        if until_ms != pending.prompt.expires_ms {
+            pending.prompt.expires_ms = until_ms;
+            pending.expires =
+                Instant::now() + Duration::from_millis(until_ms.saturating_sub(now_ms));
+        }
+        let prompt = pending.prompt.clone();
+        drop(state);
+        self.wake.notify_all();
+        Some(prompt)
     }
 
     /// Waits until prompts time out, and takes them.
@@ -307,15 +387,38 @@ impl Broker {
 mod tests {
     use super::*;
     use crate::store::Source;
+    use snitchhiker_core::rule::ContextKind;
 
     fn key(port: u16) -> PromptKey {
         PromptKey {
-            exe: Arc::from("/usr/bin/curl"),
+            program: Arc::from("/usr/bin/curl"),
             uid: 1000,
             destination: "example.com".to_owned(),
             port,
             protocol: 6,
             container: None,
+        }
+    }
+
+    fn facts(exe: &str) -> OwnedFacts {
+        OwnedFacts {
+            exe: exe.to_owned(),
+            apps: vec![],
+            cmdline: String::new(),
+            ancestors: vec![],
+            lineage: vec![],
+            uid: 1000,
+            home: None,
+            hosts: vec![Arc::from("example.com")],
+            address: "198.51.100.7".parse().unwrap(),
+            port: 443,
+            protocol: 6,
+            context: ContextKind::Host,
+            container: None,
+            vm: None,
+            netns: None,
+            sha256: None,
+            writable: false,
         }
     }
 
@@ -340,35 +443,138 @@ mod tests {
                 container: None,
                 interface: None,
             },
+            facts: facts("/usr/bin/curl"),
         }
+    }
+
+    fn hold(broker: &Broker, key: PromptKey, id: u32, now_ms: u64) -> Hold {
+        broker.hold(
+            key,
+            Held { queue: 0, id },
+            now_ms,
+            "/usr/bin/curl",
+            new_prompt,
+            || facts("/usr/bin/curl"),
+        )
     }
 
     #[test]
     fn the_same_question_is_asked_once() {
         let broker = Broker::new(vec![], Duration::from_secs(30));
-        let opened = broker.hold(key(443), Held { queue: 0, id: 1 }, 1000, new_prompt);
-        let Hold::Opened(prompt) = opened else {
+        let Hold::Opened(prompt) = hold(&broker, key(443), 1, 1000) else {
             panic!("no prompt opened");
         };
         assert_eq!((prompt.created_ms, prompt.expires_ms), (1000, 31_000));
-        assert_eq!(
-            broker.hold(key(443), Held { queue: 1, id: 2 }, 1001, new_prompt),
-            Hold::Joined(prompt.id)
-        );
-        assert!(matches!(
-            broker.hold(key(80), Held { queue: 0, id: 3 }, 1002, new_prompt),
-            Hold::Opened(_)
-        ));
+        assert_eq!(hold(&broker, key(443), 2, 1001), Hold::Joined(prompt.id));
+        assert!(matches!(hold(&broker, key(80), 3, 1002), Hold::Opened(_)));
         assert_eq!(broker.count(), 2);
         let taken = broker.take(prompt.id).unwrap();
         assert_eq!(taken.packets.len(), 2);
         assert_eq!(taken.prompt.waiting, 2);
         assert!(broker.take(prompt.id).is_none());
         // Answered: the next connection opens a new prompt.
-        assert!(matches!(
-            broker.hold(key(443), Held { queue: 0, id: 4 }, 2000, new_prompt),
-            Hold::Opened(_)
-        ));
+        assert!(matches!(hold(&broker, key(443), 4, 2000), Hold::Opened(_)));
+    }
+
+    #[test]
+    fn versions_of_a_program_are_one_question() {
+        let broker = Broker::new(vec![], Duration::from_secs(30));
+        let Hold::Opened(prompt) = hold(&broker, key(443), 1, 0) else {
+            panic!("no prompt opened");
+        };
+        let other = "/home/ada/.local/share/claude/versions/2.1.330";
+        let grew = broker.hold(
+            key(443),
+            Held { queue: 0, id: 2 },
+            1,
+            other,
+            new_prompt,
+            || facts(other),
+        );
+        let Hold::Grew(grown) = grew else {
+            panic!("not grown: {grew:?}");
+        };
+        assert_eq!(grown.id, prompt.id);
+        assert_eq!(
+            grown.exes,
+            vec!["/usr/bin/curl".to_owned(), other.to_owned()]
+        );
+        // Known now: joining again changes nothing to show.
+        assert_eq!(
+            broker.hold(
+                key(443),
+                Held { queue: 0, id: 3 },
+                2,
+                other,
+                new_prompt,
+                || facts(other)
+            ),
+            Hold::Joined(prompt.id)
+        );
+    }
+
+    #[test]
+    fn prompts_the_rules_decide_are_settled() {
+        let broker = Broker::new(vec![], Duration::from_secs(30));
+        let Hold::Opened(curl) = hold(&broker, key(443), 1, 0) else {
+            panic!("no prompt opened");
+        };
+        let other = "/opt/other";
+        broker.hold(
+            key(443),
+            Held { queue: 0, id: 2 },
+            0,
+            other,
+            new_prompt,
+            || facts(other),
+        );
+        let Hold::Opened(alone) = hold(&broker, key(80), 3, 0) else {
+            panic!("no prompt opened");
+        };
+        // A rule for curl alone: the prompt holding another program too waits; the one of curl alone is settled.
+        let settled = broker.settle(|f| (f.exe == "/usr/bin/curl").then_some((Action::Allow, 7)));
+        assert_eq!(settled.len(), 1);
+        let (pending, action, rule) = &settled[0];
+        assert_eq!(
+            (pending.prompt.id, *action, *rule),
+            (alone.id, Action::Allow, 7)
+        );
+        assert!(broker.is_open(curl.id));
+        // Both decided, but differently: still asked.
+        let split = broker.settle(|f| {
+            Some(if f.exe == other {
+                (Action::Deny, 8)
+            } else {
+                (Action::Allow, 7)
+            })
+        });
+        assert!(split.is_empty());
+        let both = broker.settle(|_| Some((Action::Deny, 9)));
+        assert_eq!(both.len(), 1);
+        assert_eq!(broker.count(), 0);
+    }
+
+    #[test]
+    fn prompts_are_given_more_time_within_a_limit() {
+        let broker = Broker::new(vec![], Duration::from_secs(30));
+        let Hold::Opened(prompt) = hold(&broker, key(443), 1, 1000) else {
+            panic!("no prompt opened");
+        };
+        assert_eq!(
+            broker.extend(prompt.id, 100_000, 2000).unwrap().expires_ms,
+            100_000
+        );
+        // Never less than it has, never past the limit.
+        assert_eq!(
+            broker.extend(prompt.id, 5000, 2000).unwrap().expires_ms,
+            100_000
+        );
+        let limit = 1000 + u64::try_from(MAX_WAIT.as_millis()).unwrap();
+        assert_eq!(
+            broker.extend(prompt.id, u64::MAX, 2000).unwrap().expires_ms,
+            limit
+        );
+        assert!(broker.extend(999, 5000, 2000).is_none());
     }
 
     #[test]
@@ -376,32 +582,20 @@ mod tests {
         let broker = Broker::new(vec![], Duration::from_secs(30));
         for id in 0..MAX_HELD {
             let id = u32::try_from(id).unwrap();
-            assert_ne!(
-                broker.hold(key(443), Held { queue: 0, id }, 0, new_prompt),
-                Hold::Full
-            );
+            assert_ne!(hold(&broker, key(443), id, 0), Hold::Full);
         }
-        assert_eq!(
-            broker.hold(key(443), Held { queue: 0, id: 999 }, 0, new_prompt),
-            Hold::Full
-        );
+        assert_eq!(hold(&broker, key(443), 999, 0), Hold::Full);
         for port in 2000..2000 + u16::try_from(MAX_PROMPTS).unwrap() - 1 {
-            assert!(matches!(
-                broker.hold(key(port), Held { queue: 0, id: 1 }, 0, new_prompt),
-                Hold::Opened(_)
-            ));
+            assert!(matches!(hold(&broker, key(port), 1, 0), Hold::Opened(_)));
         }
         assert_eq!(broker.count(), MAX_PROMPTS);
-        assert_eq!(
-            broker.hold(key(9999), Held { queue: 0, id: 1 }, 0, new_prompt),
-            Hold::Full
-        );
+        assert_eq!(hold(&broker, key(9999), 1, 0), Hold::Full);
     }
 
     #[test]
     fn prompts_time_out() {
         let broker = Broker::new(vec![], Duration::from_millis(50));
-        broker.hold(key(443), Held { queue: 0, id: 1 }, 0, new_prompt);
+        hold(&broker, key(443), 1, 0);
         let expired = broker.wait_expired();
         assert_eq!(expired.len(), 1);
         assert_eq!(broker.count(), 0);

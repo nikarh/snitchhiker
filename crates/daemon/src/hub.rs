@@ -85,6 +85,10 @@ impl Outbox {
 
 /// A notice to push: a message, or a columnar block and the strings it uses.
 #[derive(Clone)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "made once per notice and moved into a bounded queue right away; boxing would allocate twice"
+)]
 pub enum Outgoing {
     Notice(v1::notice::Body),
     Block {

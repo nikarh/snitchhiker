@@ -111,7 +111,7 @@ pub fn suggestions(
         PatternSource::Exact(exact) => exact,
         PatternSource::Regex(regex) => format!("re:{regex}"),
     };
-    let name = exe.rsplit('/').next().unwrap_or(exe).to_owned();
+    let name = generalize::name(exe);
     let name = if name.is_empty() {
         "this program".to_owned()
     } else {
@@ -209,9 +209,155 @@ pub fn suggestions(
     out
 }
 
+/// What a rule made of a prompt's answer is called, from its conditions: `claude → api.example.com:443 as ada`, as
+/// the suggestions are. `name` is the program's, `user` the name of the user its `uid` condition names.
+#[must_use]
+pub fn label(name: &str, user: &str, conditions: &Conditions) -> String {
+    let program = match conditions.exe.as_slice() {
+        [] => "any program".to_owned(),
+        _ if name.is_empty() => "this program".to_owned(),
+        _ => name.to_owned(),
+    };
+    let destination = conditions
+        .host
+        .first()
+        .or_else(|| conditions.net.first())
+        .map_or_else(|| "anywhere".to_owned(), Clone::clone);
+    let port = match conditions.port.as_slice() {
+        [port] => format!(":{port}"),
+        [] if destination != "anywhere" => ", any port".to_owned(),
+        _ => String::new(),
+    };
+    let user = match conditions.uid.as_slice() {
+        [] => String::new(),
+        [_] if !user.is_empty() => format!(" as {user}"),
+        [uid, ..] => format!(" as uid {uid}"),
+    };
+    format!("{program} → {destination}{port}{user}")
+}
+
+/// The registrable domain above `host` (`example.com` for `api.example.com`), when it isn't `host` itself: what a
+/// rule for `*.domain` names.
+#[must_use]
+pub fn registrable_domain(host: &str) -> Option<String> {
+    psl::domain_str(host)
+        .filter(|domain| *domain != host)
+        .map(str::to_owned)
+}
+
+/// The suggestions with, first, the narrowest of them limited to the user who connects (`as ada`): for a program run
+/// by a user, a rule needn't let its runs by another user out. Only a program's suggestions on the host are limited:
+/// a container's users are its own.
+#[must_use]
+pub fn for_user(
+    mut suggestions: Vec<Suggestion>,
+    context: crate::rule::ContextKind,
+    uid: u32,
+    user: &str,
+) -> Vec<Suggestion> {
+    let Some(first) = suggestions.first() else {
+        return suggestions;
+    };
+    if context != crate::rule::ContextKind::Host
+        || uid == u32::MAX
+        || first.conditions.exe.is_empty()
+        || !first.conditions.uid.is_empty()
+    {
+        return suggestions;
+    }
+    let who = if user.is_empty() {
+        format!("uid {uid}")
+    } else {
+        user.to_owned()
+    };
+    let mut narrowest = first.clone();
+    narrowest.label = format!("{} as {who}", narrowest.label);
+    narrowest.conditions.uid = vec![uid];
+    suggestions.insert(0, narrowest);
+    suggestions
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rules_from_answers_are_named_from_their_conditions() {
+        let narrow = Conditions {
+            exe: vec!["glob:{home}/.local/share/claude/versions/*".to_owned()],
+            host: vec!["api.example.com".to_owned()],
+            port: vec!["443".to_owned()],
+            uid: vec![1000],
+            ..Conditions::default()
+        };
+        assert_eq!(
+            label("claude", "ada", &narrow),
+            "claude → api.example.com:443 as ada"
+        );
+        let wide = Conditions {
+            exe: vec![],
+            net: vec!["192.0.2.0/24".to_owned()],
+            ..Conditions::default()
+        };
+        assert_eq!(
+            label("claude", "ada", &wide),
+            "any program → 192.0.2.0/24, any port"
+        );
+        let anywhere = Conditions {
+            exe: vec!["/usr/bin/curl".to_owned()],
+            ..Conditions::default()
+        };
+        assert_eq!(label("curl", "", &anywhere), "curl → anywhere");
+    }
+
+    #[test]
+    fn the_narrowest_suggestion_is_the_users_own() {
+        let all = suggestions(
+            "/usr/bin/curl",
+            None,
+            &[Arc::from("example.com")],
+            "203.0.113.9".parse().unwrap(),
+            443,
+            6,
+        );
+        let count = all.len();
+        let mine = for_user(all.clone(), crate::rule::ContextKind::Host, 1000, "ada");
+        assert_eq!(mine.len(), count + 1);
+        assert_eq!(mine[0].label, "curl → example.com:443 as ada");
+        assert_eq!(mine[0].conditions.uid, vec![1000]);
+        assert_eq!(mine[1], all[0]);
+        // Not in a container, nor for a user unknown.
+        assert_eq!(
+            for_user(
+                all.clone(),
+                crate::rule::ContextKind::Container,
+                1000,
+                "ada"
+            ),
+            all
+        );
+        assert_eq!(
+            for_user(all.clone(), crate::rule::ContextKind::Host, u32::MAX, ""),
+            all
+        );
+    }
+
+    #[test]
+    fn versioned_files_are_named_after_their_program() {
+        let all = suggestions(
+            "/home/ada/.local/share/claude/versions/2.1.332",
+            Some("/home/ada"),
+            &[Arc::from("api.anthropic.com")],
+            "203.0.113.9".parse().unwrap(),
+            443,
+            6,
+        );
+        assert_eq!(all[0].label, "claude → api.anthropic.com:443");
+        assert_eq!(
+            all[0].conditions.exe,
+            vec!["glob:{home}/.local/share/claude/versions/*".to_owned()]
+        );
+    }
 
     #[test]
     fn narrowest_first_with_the_domain_and_broad_choices_marked() {

@@ -242,3 +242,146 @@ pub fn without_listeners_no_client_decides() -> Result<(), String> {
         &result,
     )
 }
+
+/// mallory running a copy of curl at `exe` to 127.0.0.1:`port` (held, or waiting for an answer it never gets).
+fn mallory_curl(exe: &str, port: u16) -> Result<Child, String> {
+    Command::new("runuser")
+        .args(["-u", "mallory", "--", exe, "-s", "-m", "15"])
+        .arg(format!("http://127.0.0.1:{port}"))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| e.to_string())
+}
+
+pub fn versions_of_a_program_share_a_prompt() -> Result<(), String> {
+    let (_listener, port) = listener()?;
+    let dir = "/opt/e2e-tool/versions";
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    for version in ["1.0.0", "1.0.1"] {
+        std::fs::copy("/usr/bin/curl", format!("{dir}/{version}")).map_err(|e| e.to_string())?;
+    }
+    let mut daemon = Running::start("prompt-versions", ASK)?;
+    let mut client = listening()?;
+    let mut old = mallory_curl(&format!("{dir}/1.0.0"), port)?;
+    let opened = next_prompt(&mut client)?;
+    let mut new = mallory_curl(&format!("{dir}/1.0.1"), port)?;
+    // The second version joins: the prompt is sent again with both.
+    let grown = next_prompt(&mut client)?;
+    let listed = client
+        .call(v1::request::Method::ListPrompts(v1::ListPrompts {}))
+        .map_err(|e| e.to_string())?;
+    let _ = (old.kill(), new.kill(), old.wait(), new.wait());
+    daemon.stop()?;
+    let v1::response::Result::Prompts(listed) = listed else {
+        return Err("not a prompt list".to_owned());
+    };
+    let found = format!("{opened:?}\n{grown:?}\n{listed:?}");
+    check(
+        listed.prompts.len() == 1 && grown.id == opened.id,
+        "the versions got separate prompts",
+        &found,
+    )?;
+    check(
+        grown.exes.len() == 2
+            && opened.program == "glob:/opt/e2e-tool/versions/*"
+            && opened.name == "e2e-tool",
+        "the prompt doesn't name the program and its versions",
+        &found,
+    )?;
+    check(
+        opened
+            .suggestions
+            .first()
+            .is_some_and(|s| s.label.starts_with("e2e-tool → ") && s.label.ends_with("as mallory")),
+        "the narrowest suggestion isn't named after the program, for its user",
+        &found,
+    )
+}
+
+pub fn a_rule_settles_the_prompts_it_decides() -> Result<(), String> {
+    let (_first_listener, first_port) = listener()?;
+    let (_second_listener, second_port) = listener()?;
+    let mut daemon = Running::start("prompt-settle", ASK)?;
+    let mut client = listening()?;
+    let first = mallory_connect(first_port, 10)?;
+    let prompt = next_prompt(&mut client)?;
+    let second = mallory_connect(second_port, 10)?;
+    let other = next_prompt(&mut client)?;
+    // A rule for the program to 127.0.0.1 on any port: it decides the other prompt too.
+    client
+        .call(v1::request::Method::AnswerPrompt(v1::AnswerPrompt {
+            id: prompt.id,
+            action: v1::Action::Allow.into(),
+            duration: v1::Duration::Forever.into(),
+            suggestion: 0,
+            conditions: Some(v1::Conditions {
+                exe: vec![prompt.program.clone()],
+                net: vec!["127.0.0.1".to_owned()],
+                uid: vec![prompt.uid],
+                protocol: vec!["tcp".to_owned()],
+                ..v1::Conditions::default()
+            }),
+            folder: None,
+        }))
+        .map_err(|e| format!("answering: {e}"))?;
+    let resolutions = [next_resolution(&mut client)?, next_resolution(&mut client)?];
+    let (first, second) = (output(first)?, output(second)?);
+    daemon.stop()?;
+    let found = format!("{prompt:?}\n{other:?}\n{resolutions:?}\n{first}{second}");
+    let settled = resolutions.iter().find(|r| r.id == other.id);
+    check(
+        settled.is_some_and(|r| r.rule.is_some() && r.by.is_empty() && !r.timed_out),
+        "the other prompt wasn't settled by the rule",
+        &found,
+    )?;
+    check(
+        first.starts_with("connected") && second.starts_with("connected"),
+        "a connection the rule allows didn't go through",
+        &found,
+    )
+}
+
+pub fn a_prompt_is_given_more_time() -> Result<(), String> {
+    let (_listener, port) = listener()?;
+    let mut daemon = Running::start(
+        "prompt-extend",
+        "mode = \"enforce\"\nno_match = \"ask\"\nno_client = \"deny\"\non_timeout = \"deny\"\nprompt_timeout_secs = 2\n",
+    )?;
+    let mut client = listening()?;
+    let connecting = mallory_connect(port, 15)?;
+    let prompt = next_prompt(&mut client)?;
+    let until_ms = prompt.expires_ms + 4000;
+    client
+        .call(v1::request::Method::ExtendPrompt(v1::ExtendPrompt {
+            id: prompt.id,
+            until_ms,
+        }))
+        .map_err(|e| format!("extending: {e}"))?;
+    let extended = next_prompt(&mut client)?;
+    // Past its first timeout, it still waits: the answer decides it.
+    thread::sleep(Duration::from_secs(3));
+    client
+        .call(v1::request::Method::AnswerPrompt(v1::AnswerPrompt {
+            id: prompt.id,
+            action: v1::Action::Allow.into(),
+            duration: v1::Duration::Once.into(),
+            suggestion: 0,
+            conditions: None,
+            folder: None,
+        }))
+        .map_err(|e| format!("answering after the first timeout: {e}"))?;
+    let result = output(connecting)?;
+    daemon.stop()?;
+    let found = format!("{prompt:?}\n{extended:?}\n{result}");
+    check(
+        extended.id == prompt.id && extended.expires_ms == until_ms,
+        "the prompt wasn't sent again with its new time",
+        &found,
+    )?;
+    check(
+        result.starts_with("connected"),
+        "the prompt timed out though it was given more time",
+        &found,
+    )
+}

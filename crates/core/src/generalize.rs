@@ -98,9 +98,47 @@ pub fn executable(path: &str, home: Option<&str>) -> PatternSource {
     }
 }
 
+/// Directories that say nothing of which program is in them, passed over when naming one.
+const GENERIC: [&str; 10] = [
+    "bin", "sbin", "libexec", "lib", "versions", "version", "current", "releases", "dist", "build",
+];
+
+/// What a program is called, from its executable's path: the file's name, or, when the file is named after its
+/// version (`…/claude/versions/2.1.332`), the nearest directory above it that names it (`claude`).
+#[must_use]
+pub fn name(path: &str) -> String {
+    let mut segments = path.rsplit('/').filter(|s| !s.is_empty());
+    let Some(file) = segments.next() else {
+        return String::new();
+    };
+    if segment(file) == file {
+        return file.to_owned();
+    }
+    segments
+        .find(|s| segment(s) == *s && !GENERIC.contains(s) && !s.starts_with('.'))
+        .unwrap_or(file)
+        .to_owned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn programs_are_named_after_what_they_are_not_their_version() {
+        assert_eq!(name("/usr/bin/curl"), "curl");
+        assert_eq!(
+            name("/home/ada/.local/share/claude/versions/2.1.332"),
+            "claude"
+        );
+        assert_eq!(
+            name("/home/ada/.local/share/claude/versions/2.0.31/claude"),
+            "claude"
+        );
+        assert_eq!(name("/opt/app/1.2.3"), "app");
+        assert_eq!(name("/1.2.3"), "1.2.3");
+        assert_eq!(name(""), "");
+    }
 
     fn glob(text: &str) -> PatternSource {
         PatternSource::Glob(text.to_owned())

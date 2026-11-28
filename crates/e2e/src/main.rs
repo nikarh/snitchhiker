@@ -269,6 +269,18 @@ const SCENARIOS: &[Scenario] = &[
         "prompts/without-listeners-no-client-decides",
         prompts::without_listeners_no_client_decides,
     ),
+    (
+        "prompts/versions-of-a-program-share-a-prompt",
+        prompts::versions_of_a_program_share_a_prompt,
+    ),
+    (
+        "prompts/a-rule-settles-the-prompts-it-decides",
+        prompts::a_rule_settles_the_prompts_it_decides,
+    ),
+    (
+        "prompts/a-prompt-is-given-more-time",
+        prompts::a_prompt_is_given_more_time,
+    ),
     ("escape/tcp-fast-open", escape::tcp_fast_open),
     ("escape/udp-sendto", escape::udp_sendto),
     ("escape/ipv6-and-mapped-ipv4", escape::ipv6_and_mapped_ipv4),

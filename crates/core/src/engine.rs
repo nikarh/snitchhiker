@@ -55,6 +55,79 @@ pub struct Facts<'a> {
     pub writable: bool,
 }
 
+/// [`Facts`] kept: for a connection decided again later (one held for a prompt, when the rules change meanwhile).
+/// Made once per prompt, never on the packet path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnedFacts {
+    pub exe: String,
+    pub apps: Vec<String>,
+    pub cmdline: String,
+    pub ancestors: Vec<String>,
+    pub lineage: Vec<ProcessRef>,
+    pub uid: u32,
+    pub home: Option<String>,
+    pub hosts: Vec<Arc<str>>,
+    pub address: IpAddr,
+    pub port: u16,
+    pub protocol: u8,
+    pub context: ContextKind,
+    pub container: Option<crate::context::Container>,
+    pub vm: Option<crate::context::Vm>,
+    pub netns: Option<String>,
+    pub sha256: Option<String>,
+    pub writable: bool,
+}
+
+impl OwnedFacts {
+    #[must_use]
+    pub fn of(facts: &Facts<'_>) -> Self {
+        Self {
+            exe: facts.exe.to_owned(),
+            apps: facts.apps.to_vec(),
+            cmdline: facts.cmdline.to_owned(),
+            ancestors: facts.ancestors.to_vec(),
+            lineage: facts.lineage.to_vec(),
+            uid: facts.uid,
+            home: facts.home.map(str::to_owned),
+            hosts: facts.hosts.to_vec(),
+            address: facts.address,
+            port: facts.port,
+            protocol: facts.protocol,
+            context: facts.context,
+            container: facts.container.cloned(),
+            vm: facts.vm.cloned(),
+            netns: facts.netns.map(str::to_owned),
+            sha256: facts.sha256.map(str::to_owned),
+            writable: facts.writable,
+        }
+    }
+
+    /// The facts at `now_ms` (for expiring rules).
+    #[must_use]
+    pub fn facts(&self, now_ms: u64) -> Facts<'_> {
+        Facts {
+            exe: &self.exe,
+            apps: &self.apps,
+            cmdline: &self.cmdline,
+            ancestors: &self.ancestors,
+            lineage: &self.lineage,
+            uid: self.uid,
+            home: self.home.as_deref(),
+            hosts: &self.hosts,
+            address: self.address,
+            port: self.port,
+            protocol: self.protocol,
+            context: self.context,
+            container: self.container.as_ref(),
+            vm: self.vm.as_ref(),
+            netns: self.netns.as_deref(),
+            now_ms,
+            sha256: self.sha256.as_deref(),
+            writable: self.writable,
+        }
+    }
+}
+
 /// Blocklists by name, for [`RuleSet::compile_with`].
 pub type Lists = HashMap<Box<str>, Arc<Blocklist>>;
 

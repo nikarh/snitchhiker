@@ -541,6 +541,7 @@ fn handle(
             prompts: daemon.shared.broker.list(),
         }),
         Method::AnswerPrompt(answer) => answer_prompt(daemon, app, &answer),
+        Method::ExtendPrompt(extend) => extend_prompt(daemon, &extend),
         Method::Learn(learn) => self::learn(daemon, &learn),
         Method::ImportRules(import) => import_rules(daemon, caller, app, &import),
         Method::ReadOpenSnitch(_) => read_opensnitch(),
@@ -1553,6 +1554,13 @@ fn answer_prompt(daemon: &Daemon, app: &str, answer: &v1::AnswerPrompt) -> v1::r
         }
         Err(AnswerError::Invalid(message)) => error(v1::ErrorCode::Invalid, message),
         Err(AnswerError::Runtime(e)) => internal(e),
+    }
+}
+
+fn extend_prompt(daemon: &Daemon, extend: &v1::ExtendPrompt) -> v1::response::Result {
+    match daemon.extend_prompt(extend.id, extend.until_ms) {
+        Some(_) => v1::response::Result::Done(v1::Done {}),
+        None => error(v1::ErrorCode::NotFound, AnswerError::NotFound.to_string()),
     }
 }
 
@@ -3015,6 +3023,14 @@ mod tests {
         assert!(allowed(
             v1::Role::Admin,
             &Method::AnswerPrompt(v1::AnswerPrompt::default())
+        ));
+        assert!(!allowed(
+            v1::Role::Viewer,
+            &Method::ExtendPrompt(v1::ExtendPrompt::default())
+        ));
+        assert!(!allowed(
+            v1::Role::Agent,
+            &Method::ExtendPrompt(v1::ExtendPrompt::default())
         ));
         assert!(!allowed(
             v1::Role::Agent,
