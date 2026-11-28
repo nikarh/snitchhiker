@@ -3,12 +3,13 @@
 //! with their subtree. Locked rules and folders (the defaults, root's rule files) are only shown.
 
 use std::collections::BTreeSet;
+use std::rc::Rc;
 use std::sync::mpsc;
 
 use gpui::{
     App, AppContext as _, ClickEvent, Context, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _, Window,
-    div, prelude::FluentBuilder as _, px,
+    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
+    UniformListScrollHandle, Window, div, prelude::FluentBuilder as _, px, uniform_list,
 };
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::input::{Input, InputEvent, InputState};
@@ -89,12 +90,15 @@ pub struct Selection {
     selected: BTreeSet<u64>,
     /// Where a Shift range starts: the last rule clicked without Shift.
     anchor: Option<u64>,
+    /// Counts the changes: what is drawn from the selection is drawn again when it changes.
+    revision: u64,
 }
 
 impl Selection {
     /// A click on `id`'s check box, with the rules in the order shown: on its own it toggles the rule; with Shift, the
     /// rules from the last one clicked to this one take that rule's new state.
     pub fn click(&mut self, id: u64, order: &[u64], shift: bool) {
+        self.revision += 1;
         let range = shift
             .then(|| {
                 let from = order.iter().position(|r| Some(*r) == self.anchor)?;
@@ -123,6 +127,7 @@ impl Selection {
     /// takes it out; with Shift, the rules from the last one clicked to this one are selected instead (with Ctrl and
     /// Shift: added). `order` is the rules shown, in order; a rule not among them (a locked one) clears the selection.
     pub fn click_row(&mut self, id: u64, order: &[u64], ctrl: bool, shift: bool) {
+        self.revision += 1;
         if !order.contains(&id) {
             self.clear();
             return;
@@ -156,12 +161,14 @@ impl Selection {
 
     /// Selects exactly `ids` (Ctrl+A: the rules shown).
     pub fn select_all(&mut self, ids: &[u64]) {
+        self.revision += 1;
         self.selected = ids.iter().copied().collect();
         self.anchor = ids.first().copied();
     }
 
     /// Selects all of `ids`, or, when all are selected, none.
     pub fn toggle_all(&mut self, ids: &[u64]) {
+        self.revision += 1;
         if ids.iter().all(|id| self.selected.contains(id)) {
             for id in ids {
                 self.selected.remove(id);
@@ -173,6 +180,7 @@ impl Selection {
 
     /// Forgets rules that are gone.
     pub fn retain(&mut self, exists: impl Fn(u64) -> bool) {
+        self.revision += 1;
         self.selected.retain(|id| exists(*id));
         if self.anchor.is_some_and(|a| !exists(a)) {
             self.anchor = None;
@@ -180,6 +188,7 @@ impl Selection {
     }
 
     pub fn clear(&mut self) {
+        self.revision += 1;
         self.selected.clear();
         self.anchor = None;
     }
@@ -198,6 +207,11 @@ impl Selection {
     pub fn is_empty(&self) -> bool {
         self.selected.is_empty()
     }
+
+    #[must_use]
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
 }
 
 /// A rule shown: where it is in the model's list, and its folder path with name and its conditions, as drawn.
@@ -211,7 +225,7 @@ struct Row {
 /// Rules being dragged onto a folder: their ids, and what the drag shows.
 #[derive(Debug, Clone)]
 pub struct DraggedRules {
-    ids: Vec<u64>,
+    ids: Rc<[u64]>,
     label: String,
 }
 
@@ -242,6 +256,8 @@ pub struct RulesTable {
     /// folder change, not for every frame drawn while scrolling.
     rows: Vec<Row>,
     pub selection: Selection,
+    /// The selection's ids, as dragging a selected rule moves them, for the selection's revision.
+    selected: (u64, Rc<[u64]>),
     /// The column sorted by, and whether descending.
     sort: Option<(usize, bool)>,
 }
@@ -257,6 +273,7 @@ impl RulesTable {
             lifetime: None,
             rows: Vec::new(),
             selection: Selection::default(),
+            selected: (0, Rc::from([])),
             sort: None,
         }
     }
@@ -447,10 +464,25 @@ fn tier_name(tier: v1::Tier) -> &'static str {
 
 /// Every folder's path (`Apps/curl/`), at once.
 fn folder_paths(list: &v1::RuleList) -> std::collections::HashMap<u64, String> {
-    list.folders
-        .iter()
-        .map(|f| (f.id, folder_path(list, Some(f.id))))
-        .collect()
+    let by_id: std::collections::HashMap<u64, &v1::Folder> =
+        list.folders.iter().map(|f| (f.id, f)).collect();
+    let path = |id: u64| {
+        let mut names = Vec::new();
+        let mut next = Some(id);
+        for _ in 0..by_id.len() {
+            let Some(found) = next.and_then(|id| by_id.get(&id)) else {
+                break;
+            };
+            names.push(found.name.as_str());
+            next = found.parent;
+        }
+        names.iter().rev().fold(String::new(), |mut path, name| {
+            path.push_str(name);
+            path.push('/');
+            path
+        })
+    };
+    list.folders.iter().map(|f| (f.id, path(f.id))).collect()
 }
 
 /// `Apps/curl/`: the folders a rule is in.
@@ -513,13 +545,16 @@ pub fn conditions(conditions: Option<&v1::Conditions>) -> String {
 
 impl RulesTable {
     /// A rule's folder and name, which drags it (with the selection, when it is selected) onto a folder.
-    fn name_cell(&self, rule: &v1::Rule, name: SharedString) -> gpui::AnyElement {
+    fn name_cell(&mut self, rule: &v1::Rule, name: SharedString) -> gpui::AnyElement {
         let id = rule.id;
         // The selection moves together when the rule dragged is part of it.
-        let ids = if self.selection.contains(id) {
-            self.selection.ids()
+        let ids: Rc<[u64]> = if self.selection.contains(id) {
+            if self.selected.0 != self.selection.revision() {
+                self.selected = (self.selection.revision(), self.selection.ids().into());
+            }
+            Rc::clone(&self.selected.1)
         } else {
-            vec![id]
+            Rc::from([id])
         };
         let label = if ids.len() == 1 {
             rule.name.clone()
@@ -550,7 +585,8 @@ impl RulesTable {
     fn actions_cell(&self, rule: &v1::Rule) -> gpui::AnyElement {
         let id = rule.id;
         let requests = self.requests.clone();
-        let editing = (self.model.clone(), self.requests.clone(), rule.clone());
+        // The rule is looked up when clicked: drawing a row copies nothing of it.
+        let (model, editing) = (self.model.clone(), self.requests.clone());
         h_flex()
             .gap_1()
             .child(
@@ -559,8 +595,22 @@ impl RulesTable {
                     .ghost()
                     .label("Edit")
                     .on_click(move |_, window, cx| {
-                        let (model, requests, rule) = editing.clone();
-                        crate::views::editor::open(model, requests, Some(rule), window, cx);
+                        let rule = model
+                            .read(cx)
+                            .rules
+                            .rules
+                            .iter()
+                            .find(|r| r.id == id)
+                            .cloned();
+                        if let Some(rule) = rule {
+                            crate::views::editor::open(
+                                model.clone(),
+                                editing.clone(),
+                                Some(rule),
+                                window,
+                                cx,
+                            );
+                        }
                     }),
             )
             .child(
@@ -800,6 +850,34 @@ pub struct RulesPage {
     error_span: Option<std::ops::Range<usize>>,
     /// When the table is next drawn again by itself: the soonest a shown rule expires.
     wake: Option<u64>,
+    /// What the folder tree shows, worked out when the rules change: never for a frame drawn.
+    tree: Tree,
+    tree_scroll: UniformListScrollHandle,
+    /// What of the table the page shows (the selection, the folder chosen, the lifetime), as last drawn: the table
+    /// drawn again for anything else (scrolling) doesn't draw the page again.
+    seen: (u64, Option<u64>, Option<Lifetime>),
+}
+
+/// The folder tree as drawn, and the counts beside it.
+#[derive(Default)]
+struct Tree {
+    /// The model's rules revision it was worked out for.
+    revision: u64,
+    folders: Rc<[(v1::Folder, usize)]>,
+    temporaries: usize,
+    total: usize,
+}
+
+impl Tree {
+    fn of(list: &v1::RuleList, revision: u64) -> Self {
+        let temporaries = list.rules.iter().filter(|r| temporary(r)).count();
+        Self {
+            revision,
+            folders: ordered(&list.folders).into(),
+            temporaries,
+            total: list.rules.len(),
+        }
+    }
 }
 
 impl RulesPage {
@@ -821,8 +899,26 @@ impl RulesPage {
             }
         })
         .detach();
-        cx.observe(&table, |_, _, cx| cx.notify()).detach();
-        cx.observe(&model, |_, _, cx| cx.notify()).detach();
+        cx.observe(&table, |page, table, cx| {
+            let table = table.read(cx).delegate();
+            let seen = (table.selection.revision(), table.folder, table.lifetime);
+            if seen != page.seen {
+                page.seen = seen;
+                cx.notify();
+            }
+        })
+        .detach();
+        // Most of the model's updates (live events) change nothing here.
+        cx.observe(&model, |page, model, cx| {
+            let revision = model.read(cx).rules_revision;
+            if revision != page.tree.revision {
+                page.tree = Tree::of(&model.read(cx).rules, revision);
+                page.wake_at_next_expiry(cx);
+                cx.notify();
+            }
+        })
+        .detach();
+        let tree = Tree::of(&model.read(cx).rules, model.read(cx).rules_revision);
         Self {
             model,
             requests,
@@ -831,6 +927,9 @@ impl RulesPage {
             error: None,
             error_span: None,
             wake: None,
+            tree,
+            tree_scroll: UniformListScrollHandle::new(),
+            seen: (0, None, None),
         }
     }
 
@@ -856,6 +955,8 @@ impl RulesPage {
             let _ = page.update(cx, |page, cx| {
                 page.wake = None;
                 page.table.update(cx, |_, cx| cx.notify());
+                // And at the one after.
+                page.wake_at_next_expiry(cx);
                 cx.notify();
             });
         })
@@ -956,19 +1057,11 @@ impl RulesPage {
     }
 
     fn tree(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
-        self.wake_at_next_expiry(cx);
         let theme = cx.theme().clone();
-        let rules = &self.model.read(cx).rules;
-        let temporaries = rules.rules.iter().filter(|r| temporary(r)).count();
-        let total = rules.rules.len();
-        // The folders alone: the rules aren't copied for every frame the page is drawn.
-        let list = v1::RuleList {
-            folders: rules.folders.clone(),
-            rules: Vec::new(),
-        };
+        let (temporaries, total) = (self.tree.temporaries, self.tree.total);
         let chosen = self.table.read(cx).delegate().folder;
         let lifetime = self.table.read(cx).delegate().lifetime;
-        let mut column = v_flex()
+        let column = v_flex()
             .gap_px()
             .child(self.folder_row(
                 None,
@@ -991,16 +1084,29 @@ impl RulesPage {
                 cx,
             ))
             .child(div().h_2());
-        for (folder, depth) in ordered(&list) {
-            column = column.child(self.folder_row(
-                Some(folder.id),
-                folder.name.clone().into(),
-                depth,
-                chosen == Some(folder.id),
-                Some(folder),
-                cx,
-            ));
-        }
+        // Only the folders in view are drawn.
+        let folders = Rc::clone(&self.tree.folders);
+        let list = uniform_list(
+            "folder-tree",
+            folders.len(),
+            cx.processor(move |page, range: std::ops::Range<usize>, _, cx| {
+                range
+                    .filter_map(|index| folders.get(index))
+                    .map(|(folder, depth)| {
+                        page.folder_row(
+                            Some(folder.id),
+                            folder.name.clone().into(),
+                            *depth,
+                            chosen == Some(folder.id),
+                            Some(folder),
+                            cx,
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            }),
+        )
+        .track_scroll(&self.tree_scroll)
+        .flex_1();
         v_flex()
             .w(px(240.))
             .flex_none()
@@ -1026,13 +1132,8 @@ impl RulesPage {
                             })
                     }),
             )
-            .child(
-                div()
-                    .id("folder-tree")
-                    .flex_1()
-                    .overflow_y_scroll()
-                    .child(column),
-            )
+            .child(column)
+            .child(list)
             .into_any_element()
     }
 
@@ -1042,7 +1143,7 @@ impl RulesPage {
         name: SharedString,
         depth: usize,
         chosen: bool,
-        folder: Option<v1::Folder>,
+        folder: Option<&v1::Folder>,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let theme = cx.theme().clone();
@@ -1067,7 +1168,7 @@ impl RulesPage {
                 row.drag_over::<DraggedRules>(|style, _, _, cx| style.bg(cx.theme().accent))
                     .on_drop(move |dragged: &DraggedRules, _, _| {
                         let _ = requests.send(Request::EditRules(v1::EditRules {
-                            ids: dragged.ids.clone(),
+                            ids: dragged.ids.to_vec(),
                             edit: Some(v1::edit_rules::Edit::Move(v1::MoveRules { folder: id })),
                         }));
                     })
@@ -1082,7 +1183,7 @@ impl RulesPage {
                     })
                     .child(clipped(SharedString::from(format!("folder-{key}")), name)),
             )
-            .when_some(folder.filter(|_| !locked), |row, folder| {
+            .when_some(folder.filter(|_| !locked).cloned(), |row, folder| {
                 let toggled = v1::Folder {
                     enabled: !folder.enabled,
                     ..folder.clone()
@@ -1114,12 +1215,13 @@ impl RulesPage {
     }
 
     fn bulk_bar(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
-        let selection = self.table.read(cx).delegate().selection.clone();
+        let selection = &self.table.read(cx).delegate().selection;
         if selection.is_empty() {
             return None;
         }
         let ids = selection.ids();
         let count = ids.len();
+        let ids_to_delete = ids.clone();
         let send: Send = {
             let requests = self.requests.clone();
             std::rc::Rc::new(move |edit: v1::edit_rules::Edit| {
@@ -1137,24 +1239,29 @@ impl RulesPage {
                 .label(label)
                 .on_click(move |_, _, _| send(edit))
         };
-        let list = v1::RuleList {
-            folders: self.model.read(cx).rules.folders.clone(),
-            rules: Vec::new(),
-        };
         let move_to = {
             let send = send.clone();
+            let model = self.model.clone();
             Button::new("bulk-move")
                 .small()
                 .ghost()
                 .label("Move to…")
-                .dropdown_menu(move |menu, _, _| {
+                // The folders are listed when the menu opens, not for every frame drawn.
+                .dropdown_menu(move |menu, _, cx| {
+                    let list = v1::RuleList {
+                        folders: model.read(cx).rules.folders.clone(),
+                        rules: Vec::new(),
+                    };
                     let mut menu = menu.item(PopupMenuItem::new("(top level)").on_click({
                         let send = send.clone();
                         move |_, _, _| {
                             send(v1::edit_rules::Edit::Move(v1::MoveRules { folder: None }));
                         }
                     }));
-                    for (folder, _) in ordered(&list).into_iter().filter(|(f, _)| !f.locked) {
+                    for (folder, _) in ordered(&list.folders)
+                        .into_iter()
+                        .filter(|(f, _)| !f.locked)
+                    {
                         let send = send.clone();
                         let path = folder_path(&list, Some(folder.id));
                         menu = menu.item(PopupMenuItem::new(path).on_click(move |_, _, _| {
@@ -1189,7 +1296,7 @@ impl RulesPage {
                 .child(move_to)
                 .child(action)
                 .child(expires)
-                .child(self.delete_button(selection.ids()))
+                .child(self.delete_button(ids_to_delete))
                 .child(div().flex_1())
                 .child(
                     Button::new("bulk-clear")
@@ -1378,26 +1485,30 @@ fn rules_csv(list: &v1::RuleList) -> String {
 }
 
 /// The folders depth first, by name, with their depth.
-fn ordered(list: &v1::RuleList) -> Vec<(v1::Folder, usize)> {
-    fn walk(
-        list: &v1::RuleList,
-        parent: Option<u64>,
-        depth: usize,
-        out: &mut Vec<(v1::Folder, usize)>,
-    ) {
-        if depth > list.folders.len() {
-            return;
+fn ordered(folders: &[v1::Folder]) -> Vec<(v1::Folder, usize)> {
+    let mut children: std::collections::HashMap<Option<u64>, Vec<&v1::Folder>> =
+        std::collections::HashMap::new();
+    for folder in folders {
+        children.entry(folder.parent).or_default().push(folder);
+    }
+    for list in children.values_mut() {
+        list.sort_by(|a, b| a.name.cmp(&b.name));
+    }
+    // Depth first, without recursion; a cycle (never sent, but) can't loop: each folder is visited once.
+    let mut out = Vec::with_capacity(folders.len());
+    let mut visited = BTreeSet::new();
+    let mut stack: Vec<(&v1::Folder, usize)> = children
+        .get(&None)
+        .map_or_else(Vec::new, |top| top.iter().rev().map(|f| (*f, 0)).collect());
+    while let Some((folder, depth)) = stack.pop() {
+        if !visited.insert(folder.id) {
+            continue;
         }
-        let mut children: Vec<&v1::Folder> =
-            list.folders.iter().filter(|f| f.parent == parent).collect();
-        children.sort_by(|a, b| a.name.cmp(&b.name));
-        for child in children {
-            out.push((child.clone(), depth));
-            walk(list, Some(child.id), depth + 1, out);
+        out.push((folder.clone(), depth));
+        if let Some(below) = children.get(&Some(folder.id)) {
+            stack.extend(below.iter().rev().map(|f| (*f, depth + 1)));
         }
     }
-    let mut out = Vec::new();
-    walk(list, None, 0, &mut out);
     out
 }
 
@@ -1681,7 +1792,7 @@ mod tests {
         assert_eq!(folder_path(&list, None), "");
         assert_eq!(subtree(&list, 1), BTreeSet::from([1, 2]));
         assert_eq!(
-            ordered(&list)
+            ordered(&list.folders)
                 .iter()
                 .map(|(f, depth)| (f.id, *depth))
                 .collect::<Vec<_>>(),

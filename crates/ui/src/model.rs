@@ -239,6 +239,8 @@ pub struct Model {
     pub disconnected: Option<String>,
     pub status: Option<v1::Status>,
     pub rules: v1::RuleList,
+    /// Counts the times the rules were listed: what is worked out from them is worked out again when it changes.
+    pub rules_revision: u64,
     pub prompts: BTreeMap<u64, v1::Prompt>,
     pub events: Events,
     /// The history of rules and folders, newest first.
@@ -452,6 +454,7 @@ impl Model {
             }
             Update::Rules(rules) => {
                 self.rules = rules;
+                self.rules_revision += 1;
                 Changed::Rules
             }
             Update::Prompt(prompt) => {
