@@ -11,7 +11,7 @@ The desktop app and the [Android app](/install/android/) are the usual ways to a
 
 ## In the desktop app
 
-![The Prompts page: a connection waiting, with the rules it could leave](../../../assets/screenshots/prompts-light.png)
+![Two versions of claude waiting as one prompt: on the Prompts page, and in the prompt window in the corner, its countdown held while it is used](../../../assets/screenshots/prompts-light.png)
 
 A prompt opens the **prompt window**, whether or not the app's main window is open: on a Wayland compositor with layer shell (sway, Hyprland, KDE) it sits in the bottom corner above other windows, clear of notifications; elsewhere it is a small window of its own, `app_id` `snitchhiker-prompt` for window rules. It doesn't take the keyboard by itself. The prompts of every node wait in it one after another (*1 of 3*); *Later* closes it until a new prompt comes, and the prompts stay on the **Prompts** page, which shows the same cards. A prompt is also a desktop notification (*Allow once*, *Deny*, or a click to open the app) and a count on the tray icon.
 

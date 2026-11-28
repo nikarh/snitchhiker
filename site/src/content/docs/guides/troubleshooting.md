@@ -39,9 +39,10 @@ To stop blocking at once while you look, switch to monitor mode: `sudo snitchhik
 
 ## Prompts don't come
 
-- `no_match` must be `ask`, and the daemon in `enforce` mode: `snitchhiker status` shows both.
+- `no_match` must be `ask`, and the daemon in `enforce` mode: `snitchhiker status` shows both. While the node enforces with another `no_match`, the desktop app says so above every page (*Ask instead* switches it). A `daemon.toml` kept from an older package may still have `no_match = "deny"`: the package's current file is beside it as `daemon.toml.pacnew` (Arch) or `daemon.toml.dpkg-dist` (Debian).
+- The desktop app's prompt window closed with *Later* opens again only for a new prompt; the prompts wait on the **Prompts** page meanwhile.
 - A prompt needs someone to answer it: a desktop app running (it shows in `clients`), or a paired phone that can be woken. With nobody to ask, `no_client` decides at once. Check that the app is connected to the node, and on the phone, that notifications are allowed and push is set up ([Android](/install/android/)).
-- A burst of connections of one program to one destination is one prompt; they share its answer.
+- A burst of connections of one program to one destination is one prompt; they share its answer. So are the versions of a program running at once.
 - At most 1024 prompts are open at once. Past that, connections are decided by `on_timeout`; a node that reaches this is asking far too much, and `snitchhiker learn` or a broader rule is the fix.
 
 ## The desktop app can't connect

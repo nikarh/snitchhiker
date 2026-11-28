@@ -95,6 +95,11 @@ ip addr add 192.0.2.77/32 dev lo 2>/dev/null || true
 install -d -o mallory /home/mallory/src/webshop
 (cd /home/mallory/src/webshop && runuser -u mallory -- /tmp/snitchhiker-e2e-ui --agent 192.0.2.77 8077 >/dev/null 2>&1 &)
 sleep 6
+# The connection of the agent waits as a prompt: answered, so that its window is not over the proposals.
+for id in $(snitchhiker prompts | awk "/^prompt [0-9]+:/ {sub(\":\", \"\", \$2); print \$2}"); do
+  snitchhiker prompts answer "$id" deny --duration once >/dev/null 2>&1 || true
+done
+sleep 1
 runuser -u mallory -- env DBUS_SESSION_BUS_ADDRESS=$(cat /run/user/$uid/bus-address) makoctl dismiss -a || true
 page proposals
 # Its buttons are drawn armed only while the window has the keyboard: this session has none but wtype.
@@ -104,14 +109,25 @@ shot proposals
 for id in $(snitchhiker prompts | awk "/^prompt [0-9]+:/ {sub(\":\", \"\", \$2); print \$2}"); do
   snitchhiker prompts answer "$id" deny --duration once >/dev/null 2>&1 || true
 done
+sleep 7
+# Two versions of a program, an old session still on the one before: one prompt, on the Prompts page and in the
+# prompt window (bottom right), where a click arms it and holds its countdown.
 bus=$(cat /run/user/$uid/bus-address)
-runuser -u mallory -- curl -s -m 30 http://203.0.113.50:443 >/dev/null 2>&1 &
+claude=/home/mallory/.local/share/claude/versions
+install -d -o mallory "$claude"
+for version in 2.1.330 2.1.332; do install -o mallory -m 755 /usr/bin/curl "$claude/$version"; done
+runuser -u mallory -- "$claude/2.1.330" -s -m 60 http://203.0.113.50:443 >/dev/null 2>&1 &
+sleep 1
+runuser -u mallory -- "$claude/2.1.332" -s -m 60 http://203.0.113.50:443 >/dev/null 2>&1 &
 sleep 2
 runuser -u mallory -- env DBUS_SESSION_BUS_ADDRESS=$bus makoctl dismiss -a || true
 page prompts
 # Its buttons are drawn armed only while the window has the keyboard: this session has none but wtype.
 session wtype -k Shift_L -s 6000 -k Shift_L &
+sleep 1
+click 900 520
 sleep 2
+runuser -u mallory -- env DBUS_SESSION_BUS_ADDRESS=$bus makoctl dismiss -a || true
 shot prompts
 '
 
