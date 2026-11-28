@@ -3,8 +3,8 @@
 use std::sync::mpsc;
 
 use gpui::{
-    Context, Entity, IntoElement, ParentElement as _, Render, SharedString, Styled as _, Window,
-    div, px,
+    Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _, Render,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
@@ -86,6 +86,11 @@ impl Render for History {
                     }),
             );
         }
-        list
+        // Longer than the window: it scrolls.
+        div()
+            .id("history")
+            .size_full()
+            .overflow_y_scroll()
+            .child(list)
     }
 }

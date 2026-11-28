@@ -1,6 +1,9 @@
 //! Status: the node, its mode and policy, its counters, and the connection to it.
 
-use gpui::{Context, Entity, IntoElement, ParentElement as _, Render, Styled as _, Window, div};
+use gpui::{
+    Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _, Render,
+    StatefulInteractiveElement as _, Styled as _, Window, div,
+};
 use gpui_component::{ActiveTheme as _, h_flex, v_flex};
 
 use crate::model::Model;
@@ -73,6 +76,11 @@ impl Render for Status {
         if let Some(error) = &model.error {
             page = page.child(row("Last error", error.clone(), muted));
         }
-        page
+        // Longer than the window: it scrolls.
+        div()
+            .id("status")
+            .size_full()
+            .overflow_y_scroll()
+            .child(page)
     }
 }
