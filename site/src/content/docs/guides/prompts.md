@@ -13,7 +13,25 @@ The desktop app and the [Android app](/install/android/) are the usual ways to a
 
 ![The Prompts page: a connection waiting, with the rules it could leave](../../../assets/screenshots/prompts-light.png)
 
-A prompt shows on the **Prompts** page, as a desktop notification (*Allow once*, *Deny*, or a click to open the app) and as a count on the tray icon. The card offers the rules below, narrowest first and chosen; pick one, a duration, and *Allow*, *Deny* or *Reject*. The buttons arm only after a moment, and only in the focused window, so a key or click meant for another window can't answer a prompt that just appeared.
+A prompt opens the **prompt window**, whether or not the app's main window is open: on a Wayland compositor with layer shell (sway, Hyprland, KDE) it sits in the bottom corner above other windows, clear of notifications; elsewhere it is a small window of its own, `app_id` `snitchhiker-prompt` for window rules. It doesn't take the keyboard by itself. The prompts of every node wait in it one after another (*1 of 3*); *Later* closes it until a new prompt comes, and the prompts stay on the **Prompts** page, which shows the same cards. A prompt is also a desktop notification (*Allow once*, *Deny*, or a click to open the app) and a count on the tray icon.
+
+The card shows who connects where and how long is left to answer, and the rule to leave as a row of fields, each as narrow as it can be:
+
+| Field | A click widens it to |
+| --- | --- |
+| the program, every version (`claude, any version`) | this file only, then any program |
+| the host (`api.example.com`) | its domain (`*.example.com`), the address, its /24 (or /64), anywhere |
+| the port | any port |
+| the user (`as ada`) | any user |
+
+So the narrowest rule takes one click, and each widening one more; a rule naming neither a program nor a destination can't be made from a prompt. A container's or a VM's prompt offers its suggestions as a list instead. Then:
+
+- *Allow rule* (`a`) and *Deny rule* (`d`) leave the rule, for the duration chosen (forever unless changed);
+- *Allow once* (`o`) and *Reject once* (`r`) decide only the connections waiting.
+
+While the pointer is over a card, or it is clicked, its countdown holds: the app asks the node for more time (up to 10 minutes after the prompt opened), so a careful choice isn't cut short. The buttons and keys arm only after a moment, and only in the focused window, so a key or click meant for another window can't answer a prompt that just appeared.
+
+If the node enforces but `no_match` isn't `ask`, no prompt ever appears and what no rule decides is dropped (or allowed) silently: the app says so above every page and offers to ask instead.
 
 A notification's actions decide only the connections waiting, once: no rule is made from outside the app's window.
 
@@ -30,7 +48,9 @@ With nobody listening, `no_client` decides at once (`deny` by default), so a mac
 
 ## One question per destination
 
-Connections of the same program and user to the same destination, port and protocol share one prompt. A burst of parallel connections, and the retransmitted SYNs of a held one, make one question, and one answer decides all of them. Different questions are independent: a prompt left open doesn't hold up others, and nothing else gets a default answer because something is already being asked.
+Connections of the same program and user to the same destination, port and protocol share one prompt. A burst of parallel connections, and the retransmitted SYNs of a held one, make one question, and one answer decides all of them. "The same program" is the program as its rule names it (below): versions of a program running side by side, such as an old session of `claude` still on `2.1.330` and a new one on `2.1.332`, are one question, and the prompt lists the executables waiting.
+
+When the rules change while prompts wait (a rule made by answering one of them, or by hand), the prompts the rules now decide are decided as they say: answering one question with a rule wide enough for the others answers them too. Different questions are independent: a prompt left open doesn't hold up others, and nothing else gets a default answer because something is already being asked.
 
 ## What a prompt offers
 
@@ -38,16 +58,18 @@ A prompt says which program, run by which user, connects where, and offers rules
 
 ```text
 prompt 7: /home/ada/.local/share/claude/versions/2.0.31/claude (uid 1000 ada) -> api.example.com:443 proto 6, 1 waiting
-  0: claude → api.example.com:443
-  1: claude → api.example.com, any port
-  2: claude → *.example.com:443 (broad)
-  3: claude → 192.0.2.10:443
-  4: claude → 192.0.2.0/24:443 (broad)
-  5: claude → anywhere (broad)
-  6: any program → api.example.com:443 (broad)
+  0: claude → api.example.com:443 as ada
+  1: claude → api.example.com:443
+  2: claude → api.example.com, any port
+  3: claude → *.example.com:443 (broad)
+  4: claude → 192.0.2.10:443
+  5: claude → 192.0.2.0/24:443 (broad)
+  6: claude → anywhere (broad)
+  7: any program → api.example.com:443 (broad)
 ```
 
-- The **program** is its path with version numbers and hashes replaced by `*` and the user's home by `{home}`. Here: `glob:{home}/.local/share/claude/versions/*/claude`. The rule then survives updates of the program and covers it for every user.
+- The **program** is its path with version numbers and hashes replaced by `*` and the user's home by `{home}`. Here: `glob:{home}/.local/share/claude/versions/*/claude`. The rule then survives updates of the program and covers it for every user. It is named after what it is: a file named after its version (`…/claude/versions/2.1.332`) is called after the directory that names it, `claude`.
+- The **user**: the first suggestion is limited to the user who connects (on the host; a container's users are its own).
 - The **destination** is the name the program itself looked up for the address, or the address when it looked none up.
 - The **address** and its network (a /24, or a /64 for IPv6) are offered for services reached by address, or that move between addresses of one range.
 - **Broad** suggestions allow more than this destination for this program. The first suggestion is never broad: the quickest answer makes the narrowest rule.
@@ -79,7 +101,7 @@ sudo snitchhiker prompts answer 7 reject --suggestion 5 --duration hour
 
 ## Timeouts
 
-A prompt waits `prompt_timeout_secs` (30 by default); then `on_timeout` (`deny` by default) decides its connections, without making a rule. The program's own connect timeout may be shorter: a program that gives up before the answer simply retries, and the retry joins the same prompt, or is decided by the rule the answer made.
+A prompt waits `prompt_timeout_secs` (30 by default); then `on_timeout` (`deny` by default) decides its connections, without making a rule. A client can give it more time while someone is choosing (the app does while its card is used), up to 10 minutes after it opened. The program's own connect timeout may be shorter: a program that gives up before the answer simply retries, and the retry joins the same prompt, or is decided by the rule the answer made.
 
 ## In the history
 

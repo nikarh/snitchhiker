@@ -496,9 +496,15 @@ FROM-scratch container image, which has no libc to link against.
 
 ### 5.5 Prompt broker
 
-- **Pending prompts** are keyed by (app identity, destination host-or-ip, port, proto).
+- **Pending prompts** are keyed by (program, user, destination host-or-ip, port, proto, container). The program is
+  the exe path *generalised* as a rule from the prompt names it ([§6.6](#66-prompts-and-rule-suggestions)), so the
+  versions of a program running side by side (`…/claude/versions/2.1.330` and `…/2.1.332`) are one question; the
+  prompt lists the executables waiting.
   - Concurrent connections that match an open prompt join it: one question, many held packets.
   - Different keys get separate prompts in parallel. There is no global "is asking" lock.
+  - **Settled by the rules.** Whenever the rules change (a rule made from another prompt, or by hand), the waiting
+    prompts are decided again with what was known of their connections; those the rules now decide (every executable
+    held, the same way) are resolved as the rules say, without waiting for an answer or the timeout.
 - **Who gets notified, and who may answer, are separate.**
   - **Answering:** every admin client sees every pending prompt in its Prompts view, whether or not it was notified.
     The first answer from *any* of them wins. The others get `PromptResolved{by: device, rule}` and dismiss theirs.
@@ -528,6 +534,8 @@ FROM-scratch container image, which has no libc to link against.
     policy's *on-timeout action*.
   - Optionally, the "denied on timeout" result is remembered for a short time so the app doesn't re-prompt in a
     loop.
+  - **More time.** An admin client may give a prompt more time while someone is choosing (`ExtendPrompt`): never
+    less than it has, never more than 10 minutes after it opened. The prompt is sent again with its new expiry.
 - **Answer content.** Action, rule scope chosen from the suggestions, duration, and target folder.
   - An answer can also be "deny once" or "allow once": no rule is created.
   - Creating a rule goes through the same validation as any other rule edit.
@@ -918,12 +926,13 @@ One small language is used for rule search, event filters, statistics pivots and
 
 **Scope choices**, ordered narrow to broad, defaulting to the first:
 
-1. this app → this host, this port *(default)*
-2. this app → this host, any port
-3. this app → `*.registrable-domain` (only offered when it differs from the host)
-4. this app → this IP / this /24
-5. this app → anywhere *(shown with a warning colour)*
-6. any app → this host
+1. this app → this host, this port, as this user *(default; on the host only)*
+2. this app → this host, this port
+3. this app → this host, any port
+4. this app → `*.registrable-domain` (only offered when it differs from the host)
+5. this app → this IP / this /24
+6. this app → anywhere *(shown with a warning colour)*
+7. any app → this host
 
 For containers and VMs the ladder is different: see [§5.10](#510-containers-vms-and-network-namespaces). Agent
 proposals are reviewed in the same prompt surface ([§5.11](#511-agent-interface-mcp)).
@@ -948,6 +957,21 @@ The prompt shows the generalised pattern next to the literal path with a toggle:
   - keyboard shortcuts are only active while the prompt window has had focus for a moment.
 - **Batch mode.** A "pending" list where several prompts can be answered at once (useful after a fresh install, or
   on the phone).
+
+**The desktop prompt window.** A prompt opens a small window of its own, with or without the main window: on a
+Wayland compositor with layer shell an overlay in the bottom corner, above other windows, otherwise a small window
+(`app_id` `snitchhiker-prompt`). It never takes the keyboard by itself. The prompts of every node queue in it
+("1 of 3"); "Later" closes it until a new prompt comes. Each prompt shows a countdown, and:
+
+- **The rule as a row of fields**, each as narrow as it can be: the program (every version → this file → any
+  program), the destination (host → `*.domain` → address → /24 → anywhere), the port (this → any), the user (this →
+  any). A click widens a field a step, so a narrow rule takes one click and each widening one more. A rule naming
+  neither a program nor a destination can't be made from a prompt. Containers and VMs keep the suggestion ladder.
+- **Four answers:** Allow rule, Deny rule (for the duration chosen, forever by default), Allow once, Reject once;
+  keys `a`, `d`, `o`, `r` once armed.
+- **The countdown holds** while the pointer is over the prompt or it is clicked: the app asks for more time, so a
+  careful choice is never cut short.
+- While the node enforces but doesn't ask about unmatched connections, the app says so and offers to ask instead.
 
 ### 6.7 Import and export
 
@@ -2310,6 +2334,17 @@ Early because the user's own coding agents benefit immediately. It needs the pro
       (`docs/fdroid/dev.nikarh.snitchhiker.yml`), fastlane texts, icon, screenshots and the 1.0.0 changelog; release
       builds are unsigned without the release key, as F-Droid builds them.
 - [ ] Release 1.0.0.
+- [x] **Prompts as quick as OpenSnitch's, and narrower**
+  - [x] Prompts keyed by the program's generalised path: the versions of a program are one question; programs named
+        after what they are (`claude`, not `2.1.332`) in prompts, rule names and `Apps/` folders.
+  - [x] Waiting prompts settled when the rules change to decide them (they waited for the timeout, and were denied).
+  - [x] The narrowest suggestion limited to the user; `ExtendPrompt` within a limit.
+  - [x] The desktop prompt window: layer-shell overlay or small window, queue across nodes, countdown that holds
+        while used, the rule as fields widened by a click, four answers with keys
+        ([§6.6](#66-prompts-and-rule-suggestions)); the Prompts page shows the same cards.
+  - [x] A warning while the node enforces without asking about unmatched connections.
+  - [x] The Rules page drawn cheaply: the folder tree worked out when the rules change and virtualized, rows copy
+        nothing, the folder order and paths no longer quadratic in the folders.
 - [x] Remote access as a package and service of its own (decision 0016): `snitchhiker-remote` holds the iroh
       endpoint, as an unprivileged user beside the daemon, and hands it streams as file descriptors; the desktop app
       starts it as a helper. The daemon and the desktop app no longer link iroh, and a machine managed only locally
