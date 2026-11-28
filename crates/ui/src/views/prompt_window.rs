@@ -1,17 +1,17 @@
 //! The prompt window: a small window of its own that opens when a connection waits for an answer, whether or not the
 //! main window is open, with the prompts of every node in one queue ("1 of 3"). Each is a [`PromptCard`].
 //!
-//! On a Wayland compositor with layer shell (sway, Hyprland, KDE) it is an overlay in the bottom corner, above other
-//! windows and clear of notifications; elsewhere it is a small window of its own (`app_id` `snitchhiker-prompt`, for
-//! window rules). Either way it doesn't take the keyboard by itself: the answers arm only once it has been focused for a
-//! moment, so typing into another window can't answer a prompt that just appeared.
+//! It is an ordinary window, placed and sized by the window manager as it places others (`app_id`
+//! `snitchhiker-prompt`, for its rules: a tiling one can be told to float it); what doesn't fit scrolls. It doesn't ask
+//! for the keyboard, and its answers arm only once it has been focused for a moment and take Alt with their keys, so
+//! typing meant for another window can't answer a prompt that just appeared, even where it is given the keyboard.
 
 use std::sync::mpsc;
 
 use gpui::{
     AppContext as _, Bounds, Context, Entity, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _, Window,
-    WindowBounds, WindowKind, WindowOptions, div, point, prelude::FluentBuilder as _, px, size,
+    WindowBounds, WindowKind, WindowOptions, div, prelude::FluentBuilder as _, px, size,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::{ActiveTheme as _, Disableable as _, Root, Sizable as _, h_flex, v_flex};
@@ -39,51 +39,36 @@ pub struct PromptWindow {
     current: Option<Key>,
 }
 
-/// The window's size: room for a card with its fields on two lines.
-const WIDTH: f32 = 620.;
-const HEIGHT: f32 = 310.;
+/// The window's size at first: room for a card with its fields on one line. It can be resized; what doesn't fit
+/// scrolls.
+const WIDTH: f32 = 660.;
+const HEIGHT: f32 = 340.;
 
-/// Opens the prompt window for `sources`' prompts.
+/// Opens the prompt window for `sources`' prompts: an ordinary window, placed by the window manager.
 pub fn open(sources: Vec<Source>, cx: &mut gpui::App) -> Option<gpui::WindowHandle<Root>> {
-    let build = |sources: Vec<Source>| {
-        move |window: &mut Window, cx: &mut gpui::App| {
-            let view = cx.new(|cx| PromptWindow::new(sources, window, cx));
-            cx.new(|cx| Root::new(view, window, cx))
-        }
-    };
-    let bounds = Bounds {
-        origin: point(px(0.), px(0.)),
-        size: size(px(WIDTH), px(HEIGHT)),
-    };
-    let options = |kind: WindowKind| WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(bounds)),
+    let options = WindowOptions {
+        // Centred where the platform lets an app say (X11); on Wayland the compositor places it.
+        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+            None,
+            size(px(WIDTH), px(HEIGHT)),
+            cx,
+        ))),
+        window_min_size: Some(size(px(420.), px(260.))),
         titlebar: Some(gpui::TitlebarOptions {
             title: Some("Snitchhiker: a connection waits".into()),
             ..gpui::TitlebarOptions::default()
         }),
         focus: false,
-        kind,
-        is_resizable: false,
+        kind: WindowKind::Normal,
         is_minimizable: false,
         app_id: Some("snitchhiker-prompt".to_owned()),
         ..WindowOptions::default()
     };
-    if std::env::var_os("WAYLAND_DISPLAY").is_some() {
-        use gpui::layer_shell::{Anchor, KeyboardInteractivity, Layer, LayerShellOptions};
-        let overlay = WindowKind::LayerShell(LayerShellOptions {
-            namespace: "snitchhiker-prompt".to_owned(),
-            layer: Layer::Top,
-            anchor: Anchor::BOTTOM | Anchor::RIGHT,
-            margin: Some((px(0.), px(12.), px(12.), px(0.))),
-            keyboard_interactivity: KeyboardInteractivity::OnDemand,
-            ..LayerShellOptions::default()
-        });
-        if let Ok(handle) = cx.open_window(options(overlay), build(sources.clone())) {
-            return Some(handle);
-        }
-    }
-    cx.open_window(options(WindowKind::Normal), build(sources))
-        .ok()
+    cx.open_window(options, |window, cx| {
+        let view = cx.new(|cx| PromptWindow::new(sources, window, cx));
+        cx.new(|cx| Root::new(view, window, cx))
+    })
+    .ok()
 }
 
 impl PromptWindow {

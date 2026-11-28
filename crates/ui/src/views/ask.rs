@@ -1,9 +1,9 @@
 //! A prompt to answer, as the prompt window and the Prompts page show it: who connects where, a countdown, the rule
 //! to leave and four answers.
 //!
-//! The rule is put together from a row of fields (the program, the destination, the port, the user), each as narrow
-//! as it can be at first: a quick "Allow rule" leaves the narrowest rule, and each click on a field widens it one
-//! step (the program: every version, this file, any program; the destination: the host, its domain, the address, its
+//! The rule is put together from a row of fields (the program, the destination, the port, the user), each a menu of
+//! its choices from narrowest to broadest, the narrowest chosen at first: a quick "Allow rule" leaves the narrowest
+//! rule (the program: every version, this file, any program; the destination: the host, its domain, the address, its
 //! network, anywhere). A container's or a VM's prompt offers the daemon's suggestions instead, which know their
 //! identities.
 //!
@@ -30,16 +30,18 @@ use crate::backend::Request;
 use crate::views::events::protocol;
 use crate::views::prompts::Focus;
 
+// With a modifier: the window may get the keyboard as it opens (a tiling compositor focuses new windows), and text
+// typed for another window must not answer.
 gpui::actions!(
     ask,
     [
-        /// `a`: allow, leaving the rule shown.
+        /// Alt+A: allow, leaving the rule shown.
         AllowRule,
-        /// `d`: deny, leaving the rule shown.
+        /// Alt+D: deny, leaving the rule shown.
         DenyRule,
-        /// `o`: allow these connections once, leaving no rule.
+        /// Alt+O: allow these connections once, leaving no rule.
         AllowOnce,
-        /// `r`: reject these connections once, leaving no rule.
+        /// Alt+R: reject these connections once, leaving no rule.
         RejectOnce,
     ]
 );
@@ -49,10 +51,10 @@ const KEYS: &str = "PromptCard";
 
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
-        KeyBinding::new("a", AllowRule, Some(KEYS)),
-        KeyBinding::new("d", DenyRule, Some(KEYS)),
-        KeyBinding::new("o", AllowOnce, Some(KEYS)),
-        KeyBinding::new("r", RejectOnce, Some(KEYS)),
+        KeyBinding::new("alt-a", AllowRule, Some(KEYS)),
+        KeyBinding::new("alt-d", DenyRule, Some(KEYS)),
+        KeyBinding::new("alt-o", AllowOnce, Some(KEYS)),
+        KeyBinding::new("alt-r", RejectOnce, Some(KEYS)),
     ]);
 }
 
@@ -423,76 +425,73 @@ impl PromptCard {
         cx.notify();
     }
 
-    /// One field of the rule: a click widens it a step (and the last step goes back to the first).
+    /// One field of the rule: its name, and a menu of its choices, narrowest first, with the one chosen checked.
     fn field(
         &self,
         key: &'static str,
+        name: &'static str,
         steps: &[Step],
         chosen: usize,
         cx: &mut Context<Self>,
     ) -> Option<gpui::AnyElement> {
         let step = steps.get(chosen)?;
         let theme = cx.theme().clone();
-        let count = steps.len();
-        let next = steps.get((chosen + 1) % count).map(|s| s.label.clone());
-        let pick = move |scope: &mut Scope| {
-            let value = match key {
-                "program" => &mut scope.program,
-                "destination" => &mut scope.destination,
-                "port" => &mut scope.port,
-                _ => &mut scope.user,
+        let card = cx.entity();
+        let choices: Vec<(String, bool)> =
+            steps.iter().map(|s| (s.label.clone(), s.broad)).collect();
+        let menu =
+            move |mut menu: gpui_component::menu::PopupMenu, _: &mut Window, _: &mut Context<_>| {
+                for (index, (label, broad)) in choices.iter().enumerate() {
+                    let card = card.clone();
+                    let label = if *broad {
+                        format!("{label}  (broad)")
+                    } else {
+                        label.clone()
+                    };
+                    menu = menu.item(PopupMenuItem::new(label).checked(index == chosen).on_click(
+                        move |_, _, cx| {
+                            card.update(cx, |card, cx| {
+                                let value = match key {
+                                    "program" => &mut card.scope.program,
+                                    "destination" => &mut card.scope.destination,
+                                    "port" => &mut card.scope.port,
+                                    _ => &mut card.scope.user,
+                                };
+                                *value = index;
+                                card.hold(cx);
+                                cx.notify();
+                            });
+                        },
+                    ));
+                }
+                menu
             };
-            *value = (*value + 1) % count.max(1);
-        };
-        let color = if step.broad {
-            theme.warning
+        let button = Button::new(SharedString::from(format!(
+            "field-{key}-{}",
+            self.prompt.id
+        )))
+        .small()
+        .outline()
+        .label(step.label.clone())
+        .when(step.broad, |b| b.text_color(theme.warning));
+        let button = if steps.len() > 1 {
+            button
+                .dropdown_caret(true)
+                .dropdown_menu(menu)
+                .into_any_element()
         } else {
-            theme.foreground
+            button.disabled(true).into_any_element()
         };
         Some(
-            h_flex()
-                .id(SharedString::from(format!(
-                    "field-{key}-{}",
-                    self.prompt.id
-                )))
-                .gap_1()
-                .px_2()
-                .py_1()
-                .rounded(theme.radius)
-                .border_1()
-                .border_color(if step.broad {
-                    theme.warning
-                } else {
-                    theme.border
-                })
-                .bg(theme.secondary)
-                .text_color(color)
-                .font_family(theme.mono_font_family.clone())
-                .text_sm()
-                .when(count > 1, |chip| {
-                    chip.cursor_pointer()
-                        .hover(|chip| chip.bg(theme.secondary_hover))
-                        .on_click(cx.listener(move |card, _, _, cx| {
-                            pick(&mut card.scope);
-                            card.hold(cx);
-                            cx.notify();
-                        }))
-                        .tooltip(move |window, cx| {
-                            gpui_component::tooltip::Tooltip::new(format!(
-                                "Click: {}",
-                                next.clone().unwrap_or_default()
-                            ))
-                            .build(window, cx)
-                        })
-                })
-                .child(step.label.clone())
-                .when(count > 1, |chip| {
-                    chip.child(
-                        Icon::new(gpui_kit_assets::IconName::ChevronsUpDown)
-                            .xsmall()
-                            .text_color(theme.muted_foreground),
-                    )
-                })
+            v_flex()
+                .gap_0p5()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(name),
+                )
+                .child(button)
                 .into_any_element(),
         )
     }
@@ -600,23 +599,29 @@ impl PromptCard {
             .into_any_element()
     }
 
-    /// The fields of the rule, in a row.
+    /// The fields of the rule, in a row: each a menu.
     fn rule_fields(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let muted = cx.theme().muted_foreground;
         let fields = self.fields.clone();
         h_flex()
-            .gap_1()
+            .gap_2()
             .flex_wrap()
-            .children(self.field("program", &fields.program, self.scope.program, cx))
-            .child(div().text_color(muted).child("→"))
+            .items_end()
+            .children(self.field(
+                "program",
+                "Program",
+                &fields.program,
+                self.scope.program,
+                cx,
+            ))
             .children(self.field(
                 "destination",
+                "To",
                 &fields.destination,
                 self.scope.destination,
                 cx,
             ))
-            .children(self.field("port", &fields.port, self.scope.port, cx))
-            .children(self.field("user", &fields.user, self.scope.user, cx))
+            .children(self.field("port", "Port", &fields.port, self.scope.port, cx))
+            .children(self.field("user", "User", &fields.user, self.scope.user, cx))
             .into_any_element()
     }
 
@@ -657,7 +662,7 @@ impl PromptCard {
             .gap_2()
             .flex_wrap()
             .child(
-                button("allow-rule", "Allow rule", "a")
+                button("allow-rule", "Allow rule", "Alt+A")
                     .primary()
                     .when(everything, |b| b.disabled(true))
                     .on_click(cx.listener(|card, _, window, cx| {
@@ -665,7 +670,7 @@ impl PromptCard {
                     })),
             )
             .child(
-                button("deny-rule", "Deny rule", "d")
+                button("deny-rule", "Deny rule", "Alt+D")
                     .danger()
                     .when(everything, |b| b.disabled(true))
                     .on_click(cx.listener(|card, _, window, cx| {
@@ -674,14 +679,14 @@ impl PromptCard {
             )
             .child(div().flex_1())
             .child(
-                button("allow-once", "Allow once", "o")
+                button("allow-once", "Allow once", "Alt+O")
                     .outline()
                     .on_click(cx.listener(|card, _, window, cx| {
                         card.answer(v1::Action::Allow, false, window, cx);
                     })),
             )
             .child(
-                button("reject-once", "Reject once", "r")
+                button("reject-once", "Reject once", "Alt+R")
                     .outline()
                     .on_click(cx.listener(|card, _, window, cx| {
                         card.answer(v1::Action::Reject, false, window, cx);
@@ -814,7 +819,7 @@ impl Render for PromptCard {
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(theme.muted_foreground)
                                     .child(if fields {
-                                        "Rule (click a field to widen it)"
+                                        "Rule (each field from narrowest)"
                                     } else {
                                         "Rule"
                                     }),
