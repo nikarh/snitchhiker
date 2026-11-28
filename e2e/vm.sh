@@ -143,6 +143,10 @@ $(packages | sed 's/^/  - /')
 runcmd:
   # Rootless containers for the test user: its subordinate ids.
   - grep -q '^mallory:' /etc/subuid || usermod --add-subuids 200000-265535 --add-subgids 200000-265535 mallory
+  # Provisioned once: the image's later boots don't run cloud-init again (its state is cleaned before the image is
+  # kept). Its full upgrade would replace the running kernel's modules whenever a newer kernel came out, and nftables
+  # and NFQUEUE could no longer load.
+  - touch /etc/cloud/cloud-init.disabled
   - touch /var/lib/snitchhiker-e2e-ready
 EOF
 }
@@ -154,7 +158,7 @@ image() {
   echo "${STATE_DIR}/${DISTRO}-${hash}.qcow2"
 }
 
-# cloud-init's seed: on the provisioned image the same instance, so it does nothing again.
+# cloud-init's seed, for provisioning (cloud-init is disabled on the provisioned image).
 seed() {
   local seed_dir="${DIR}/seed"
   mkdir -p "${seed_dir}"
