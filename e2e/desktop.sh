@@ -22,36 +22,61 @@ ui() {
 pass() { echo "ok    desktop/$1"; }
 fail() { echo "FAIL  desktop/$1: $2"; echo "$3" | sed 's/^/      /'; failed=1; }
 
-# 1. A prompt answered in the app: Allow rule on its card (on the Prompts page) leaves a rule in the program's folder.
-ui "${shots}/prompt" '
+# 1. The prompt window, closed with Later, opens again from Prompts in the rail; Allow once there decides the
+# connection and leaves no rule.
+SNITCHHIKER_UI_PROMPTS=1 ui "${shots}/prompt" '
 pkill -x curl || true
 for id in $(snitchhiker rules | awk "\$1 ~ /^[0-9]+\$/ {print \$1}"); do snitchhiker rules rm "$id" >/dev/null; done
 for id in $(snitchhiker folders | awk "\$1 ~ /^[0-9]+\$/ {print \$1}"); do snitchhiker folders rm "$id" >/dev/null 2>&1 || true; done
+# The own traffic of the VM (systemd) is allowed, and what of it waits answered: the prompt shown is the one here.
+snitchhiker rules add allow --exe "glob:/usr/lib/systemd/**" --name "systemd" >/dev/null
+snitchhiker rules add allow --exe /usr/bin/snitchhiker-remote --name "remote" >/dev/null
+pkill -x curl || true
+pkill -f /opt/tool/versions || true
+sleep 1
+for id in $(snitchhiker prompts | awk "/^prompt [0-9]+:/ {sub(\":\", \"\", \$2); print \$2}"); do snitchhiker prompts answer "$id" deny --duration once >/dev/null 2>&1 || true; done
 runuser -u mallory -- curl -s -m 20 http://198.51.100.7:443 >/dev/null 2>&1 &
 sleep 2
 shot asked
 # The buttons arm only once the window has been active (has the keyboard) a moment. This headless session has no
 # keyboard other than the one wtype makes, while it runs: one kept for a few seconds gives the seat a keyboard, and the
 # focused window the keyboard focus.
-session wtype -k Shift_L -s 5000 -k Shift_L &
-sleep 2
-click 285 277
+session wtype -k Shift_L -s 8000 -k Shift_L &
+sleep 1
+# Later (the prompt window floats in the bottom right corner, as the sway rule here says), then Prompts in the rail.
+click 645 704
+sleep 1
+shot later
+page prompts
+sleep 1
+# It opens without the keyboard: a click on it gives it, and its answers arm a moment later.
+click 948 418
+click 1113 588
 sleep 2
 { snitchhiker rules; snitchhiker events --limit 5; } > /tmp/desktop-result.txt' "${ask}" >/dev/null 2>&1
 out=$(result)
-if grep -q "Apps/curl/curl → 198.51.100.7:443 as mallory" <<<"${out}" && grep -q "allow  uid 1001   /usr/bin/curl -> 198.51.100.7:443" <<<"${out}"; then
-  pass prompt-answered-in-the-app
+if grep -q "allow  uid 1001   /usr/bin/curl -> 198.51.100.7:443" <<<"${out}" && ! grep -q "Apps/curl" <<<"${out}"; then
+  pass prompt-window-reopened-from-the-rail
 else
-  fail prompt-answered-in-the-app "the answer didn't leave the rule, or the connection wasn't allowed" "${out}"
+  fail prompt-window-reopened-from-the-rail "the window didn't open again, or Allow once didn't decide (or left a rule)" "${out}"
 fi
 
-# 1b. The prompt window: it opens by itself (an overlay in the bottom corner); a click on the port widens the rule to
-# any port, and Allow rule leaves that rule. Two versions of a program are one prompt, and the rule covers both.
-ui "${shots}/prompt-window" '
+# 1b. The prompt window opens by itself; "any port" from its Port menu widens the rule, and Allow rule leaves that
+# rule. Two versions of a program are one prompt, and the rule covers both.
+SNITCHHIKER_UI_PROMPTS=1 ui "${shots}/prompt-window" '
 pkill -x curl || true
+pkill -f /opt/tool || true
 for id in $(snitchhiker rules | awk "\$1 ~ /^[0-9]+\$/ {print \$1}"); do snitchhiker rules rm "$id" >/dev/null; done
 for id in $(snitchhiker folders | awk "\$1 ~ /^[0-9]+\$/ {print \$1}"); do snitchhiker folders rm "$id" >/dev/null 2>&1 || true; done
+# The own traffic of the VM (systemd) is allowed, and what of it waits answered: the prompt shown is the one here.
+snitchhiker rules add allow --exe "glob:/usr/lib/systemd/**" --name "systemd" >/dev/null
+snitchhiker rules add allow --exe /usr/bin/snitchhiker-remote --name "remote" >/dev/null
+pkill -x curl || true
+pkill -f /opt/tool/versions || true
+sleep 1
+for id in $(snitchhiker prompts | awk "/^prompt [0-9]+:/ {sub(\":\", \"\", \$2); print \$2}"); do snitchhiker prompts answer "$id" deny --duration once >/dev/null 2>&1 || true; done
 install -d /opt/tool/versions
+rm -f /opt/tool/versions/1.0.0 /opt/tool/versions/1.0.1
 cp /usr/bin/curl /opt/tool/versions/1.0.0
 cp /usr/bin/curl /opt/tool/versions/1.0.1
 runuser -u mallory -- /opt/tool/versions/1.0.0 -s -m 20 http://198.51.100.7:443 >/dev/null 2>&1 &
@@ -61,12 +86,12 @@ sleep 2
 shot window
 session wtype -k Shift_L -s 6000 -k Shift_L &
 sleep 1
-click 1030 576
-sleep 1
-click 730 617
+click 943 551
+click 950 604
+click 679 588
 sleep 2
 shot answered
-{ snitchhiker prompts; snitchhiker rules; snitchhiker events --limit 5; } > /tmp/desktop-result.txt' "${ask}" >/dev/null 2>&1
+{ snitchhiker prompts; snitchhiker rules; snitchhiker events --limit 8; } > /tmp/desktop-result.txt' "${ask}" >/dev/null 2>&1
 out=$(result)
 if grep -q "Apps/tool/tool → 198.51.100.7, any port as mallory" <<<"${out}" \
   && [ "$(grep -c "allow  uid 1001   /opt/tool/versions/1.0.[01] -> 198.51.100.7:443" <<<"${out}")" -ge 2 ]; then
@@ -79,6 +104,14 @@ fi
 ui "${shots}/edit" '
 for id in $(snitchhiker rules | awk "\$1 ~ /^[0-9]+\$/ {print \$1}"); do snitchhiker rules rm "$id" >/dev/null; done
 snitchhiker rules add allow --exe /usr/bin/curl --host api.example.com --port 443 --name "curl API" >/dev/null
+# The own traffic of the VM (systemd) is allowed, and what of it waits answered: no prompt sign above the page moves
+# what is clicked.
+snitchhiker rules add allow --exe "glob:/usr/lib/systemd/**" --name "systemd" >/dev/null
+snitchhiker rules add allow --exe /usr/bin/snitchhiker-remote --name "remote" >/dev/null
+pkill -x curl || true
+pkill -f /opt/tool/versions || true
+sleep 1
+for id in $(snitchhiker prompts | awk "/^prompt [0-9]+:/ {sub(\":\", \"\", \$2); print \$2}"); do snitchhiker prompts answer "$id" deny --duration once >/dev/null 2>&1 || true; done
 sleep 1
 page rules
 click 1174 158
@@ -182,6 +215,15 @@ printf "%s" "{\"name\": \"002-lists\", \"enabled\": true, \"action\": \"deny\", 
 printf "%s" "{\"Enabled\": true, \"SystemRules\": [{\"Chains\": [{\"Name\": \"nat_output\", \"Family\": \"inet\", \"Type\": \"natdest\", \"Hook\": \"output\", \"Policy\": \"accept\", \"Rules\": [{\"Enabled\": true, \"Description\": \"redirect\", \"Target\": \"redirect\"}]}]}]}" > /etc/opensnitchd/system-fw.json
 # Root-only, as OpenSnitch keeps them: the app (running as the user) gets them from the node.
 chmod 600 /etc/opensnitchd/rules/*.json /etc/opensnitchd/system-fw.json
+# The own traffic of the VM (systemd) is allowed, and what of it waits answered: no prompt sign above the page moves
+# what is clicked.
+snitchhiker rules add allow --exe "glob:/usr/lib/systemd/**" --name "systemd" >/dev/null
+snitchhiker rules add allow --exe /usr/bin/snitchhiker-remote --name "remote" >/dev/null
+pkill -x curl || true
+pkill -f /opt/tool/versions || true
+sleep 1
+for id in $(snitchhiker prompts | awk "/^prompt [0-9]+:/ {sub(\":\", \"\", \$2); print \$2}"); do snitchhiker prompts answer "$id" deny --duration once >/dev/null 2>&1 || true; done
+sleep 1
 page rules
 sleep 1
 click 977 89

@@ -12,6 +12,7 @@
 # daemon.toml: settings for the daemon meanwhile; the packaged file is put back afterwards.
 # SNITCHHIKER_UI_PREFS: the app's ui.toml (`appearance = "dark"`), written before it starts.
 # SNITCHHIKER_UI_BEFORE: a shell snippet run as root once the daemon is up, before the app starts.
+# SNITCHHIKER_UI_PROMPTS=1: the prompt window is shown (in the bottom right corner); otherwise it is kept out of sight.
 # SNITCHHIKER_UI_REMOTE=1: the node's remote access (snitchhiker-remote.service) runs meanwhile, with the packaged
 # remote.toml.
 #
@@ -54,6 +55,9 @@ if [ -n '${config}' ]; then printf '%s\n' '${config}' > /etc/snitchhiker/daemon.
 groupadd -f e2e-admins
 usermod -aG e2e-admins mallory
 grep -q '^admin_groups' /etc/snitchhiker/daemon.toml || printf 'admin_groups = ["e2e-admins"]\n' >> /etc/snitchhiker/daemon.toml
+# What an earlier run left connecting would be asked about again as the app starts.
+pkill -x curl || true
+pkill -f /opt/tool/versions || true
 systemctl restart snitchhikerd
 if [ -n '${SNITCHHIKER_UI_REMOTE:-}' ]; then
   systemctl start snitchhiker-remote
@@ -74,11 +78,23 @@ pkill -u mallory -x sway || true
 pkill -u mallory -f snitchhiker-ui || true
 pkill -u mallory -x mako || true
 pkill -u mallory -x dbus-daemon || true
+# The prompt window floats, as the documentation tells sway users to have it (sway tiles new windows otherwise). With
+# SNITCHHIKER_UI_PROMPTS=1 it shows in the bottom right corner, without taking the keyboard; otherwise it is kept out
+# of sight (the scratchpad), so that prompts for the VM's own traffic don't cover what scenarios about something
+# else click.
+if [ -n '${SNITCHHIKER_UI_PROMPTS:-}' ]; then
+  printf '%s\n' 'for_window [app_id="snitchhiker-prompt"] floating enable, move position 616 354' \
+    'no_focus [app_id="snitchhiker-prompt"]' > /tmp/sway.conf
+else
+  printf '%s\n' 'for_window [app_id="snitchhiker-prompt"] floating enable, move scratchpad' \
+    'no_focus [app_id="snitchhiker-prompt"]' > /tmp/sway.conf
+fi
+chmod 644 /tmp/sway.conf
 # One session bus for sway, the notification server (mako) and the app; its address is kept for makoctl.
 runuser -u mallory -- env XDG_RUNTIME_DIR=/run/user/\$uid WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 \
   WLR_RENDERER=pixman dbus-run-session -- sh -c '
     echo "\$DBUS_SESSION_BUS_ADDRESS" > "\$XDG_RUNTIME_DIR/bus-address"
-    sway -c /dev/null >/tmp/sway.log 2>&1 &
+    sway -c /tmp/sway.conf >/tmp/sway.log 2>&1 &
     while [ ! -S "\$XDG_RUNTIME_DIR/wayland-1" ]; do sleep 0.1; done
     export WAYLAND_DISPLAY=wayland-1
     mako >/tmp/mako.log 2>&1 &

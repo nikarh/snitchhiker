@@ -110,8 +110,8 @@ for id in $(snitchhiker prompts | awk "/^prompt [0-9]+:/ {sub(\":\", \"\", \$2);
   snitchhiker prompts answer "$id" deny --duration once >/dev/null 2>&1 || true
 done
 sleep 7
-# Two versions of a program, an old session still on the one before: one prompt, on the Prompts page and in the
-# prompt window (bottom right), where a click arms it and holds its countdown.
+# Two versions of a program, an old session still on the one before: one prompt, in the prompt window (floating in
+# the bottom right corner, as the sway rule of scripts/ui-vm.sh says), its Program menu open.
 bus=$(cat /run/user/$uid/bus-address)
 claude=/home/mallory/.local/share/claude/versions
 install -d -o mallory "$claude"
@@ -121,12 +121,14 @@ sleep 1
 runuser -u mallory -- "$claude/2.1.332" -s -m 60 http://203.0.113.50:443 >/dev/null 2>&1 &
 sleep 2
 runuser -u mallory -- env DBUS_SESSION_BUS_ADDRESS=$bus makoctl dismiss -a || true
-page prompts
+page events
 # Its buttons are drawn armed only while the window has the keyboard: this session has none but wtype.
 session wtype -k Shift_L -s 6000 -k Shift_L &
 sleep 1
-click 900 520
-sleep 2
+click 948 418
+sleep 1
+click 706 575
+sleep 1
 runuser -u mallory -- env DBUS_SESSION_BUS_ADDRESS=$bus makoctl dismiss -a || true
 shot prompts
 '
@@ -138,7 +140,7 @@ prompt_timeout_secs = 120'
 
 for theme in ${SCREENSHOT_THEMES:-light}; do
   shots=$(mktemp -d)
-  SNITCHHIKER_UI_BEFORE="${before}" SNITCHHIKER_UI_PREFS="appearance = \"${theme}\"" \
+  SNITCHHIKER_UI_PROMPTS=1 SNITCHHIKER_UI_BEFORE="${before}" SNITCHHIKER_UI_PREFS="appearance = \"${theme}\"" \
     scripts/ui-vm.sh "${shots}" "${pages}" "${ask}" >/dev/null 2>&1
   for shot in "${shots}"/*.png; do
     name=$(basename "${shot}" .png)
