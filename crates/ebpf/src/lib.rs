@@ -3,16 +3,54 @@
 //! The programs (in `bpf/`, `GPL-2.0-only OR MIT`) record, for every new TCP connection and UDP flow, which process
 //! opened it, keyed by the flow; [`Attribution::owner`] looks a queued packet's flow up. The hooks run before the
 //! flow's first packet leaves, so its owner is known by the time the packet is queued.
+//!
+//! [`Resolutions`] are the names processes resolve through libc's `getaddrinfo()`, with the addresses it returned
+//! them (uprobes, `bpf/names.bpf.c`).
 
 use std::net::IpAddr;
 
-use aya::maps::{HashMap, MapData};
-use aya::programs::{FEntry, FExit};
+use aya::maps::{HashMap, MapData, RingBuf};
+use aya::programs::{FEntry, FExit, UProbe, uprobe::UProbeScope};
 use aya::{Btf, Ebpf};
 
 /// The compiled programs (`build.rs`), aligned as the ELF parser needs.
 static ATTRIBUTION: &[u8] =
     aya::include_bytes_aligned!(concat!(env!("OUT_DIR"), "/attribution.bpf.o"));
+
+static NAMES: &[u8] = aya::include_bytes_aligned!(concat!(env!("OUT_DIR"), "/names.bpf.o"));
+
+/// Where distributions keep the C library, for when this process doesn't map it itself (a static build).
+const LIBC_PATHS: &[&str] = &[
+    "/usr/lib/libc.so.6",
+    "/usr/lib/x86_64-linux-gnu/libc.so.6",
+    "/lib/x86_64-linux-gnu/libc.so.6",
+    "/usr/lib/aarch64-linux-gnu/libc.so.6",
+    "/lib/aarch64-linux-gnu/libc.so.6",
+    "/usr/lib64/libc.so.6",
+    "/lib64/libc.so.6",
+];
+
+/// The system's C library: the one this process is linked to (from its memory map), or where distributions keep it.
+fn libc_path() -> Option<std::path::PathBuf> {
+    let maps = std::fs::read_to_string("/proc/self/maps").unwrap_or_default();
+    maps.lines()
+        .filter_map(|line| line.split_whitespace().nth(5))
+        .find(|path| {
+            std::path::Path::new(path)
+                .file_name()
+                .is_some_and(|name| name == "libc.so.6")
+        })
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            LIBC_PATHS
+                .iter()
+                .map(std::path::PathBuf::from)
+                .find(|path| path.exists())
+        })
+}
+const ADDRESSES: usize = 8;
+const NAME_LEN: usize = 256;
+const RESOLVED_LEN: usize = 24 + ADDRESSES * 16 + NAME_LEN;
 
 /// Each entry program and the kernel function it is attached to.
 const ENTRY_HOOKS: &[(&str, &str)] = &[
@@ -242,6 +280,106 @@ impl Attribution {
     }
 }
 
+/// A name a process resolved through `getaddrinfo()`, with the addresses it was given.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Resolved {
+    pub pid: u32,
+    /// When the process started, in nanoseconds since boot; with `pid`, it identifies the process.
+    pub start_boottime: u64,
+    /// The name as the process asked it (it may be an address written out, or not end in a dot).
+    pub name: String,
+    pub addresses: Vec<IpAddr>,
+}
+
+impl Resolved {
+    fn decode(bytes: &[u8]) -> Option<Self> {
+        let start_boottime = u64::from_ne_bytes(bytes.get(0..8)?.try_into().ok()?);
+        let pid = u32::from_ne_bytes(bytes.get(8..12)?.try_into().ok()?);
+        let count =
+            usize::try_from(u32::from_ne_bytes(bytes.get(12..16)?.try_into().ok()?)).ok()?;
+        let families = bytes.get(16..16 + ADDRESSES)?;
+        let mut addresses = Vec::with_capacity(count.min(ADDRESSES));
+        for index in 0..count.min(ADDRESSES) {
+            let at = 24 + index * 16;
+            let raw = bytes.get(at..at + 16)?;
+            addresses.push(match *families.get(index)? {
+                AF_INET => IpAddr::from(<[u8; 4]>::try_from(raw.get(..4)?).ok()?),
+                AF_INET6 => IpAddr::from(<[u8; 16]>::try_from(raw).ok()?),
+                _ => continue,
+            });
+        }
+        let name = bytes.get(24 + ADDRESSES * 16..RESOLVED_LEN)?;
+        let end = name.iter().position(|&b| b == 0).unwrap_or(name.len());
+        Some(Self {
+            pid,
+            start_boottime,
+            name: String::from_utf8_lossy(name.get(..end)?).into_owned(),
+            addresses,
+        })
+    }
+}
+
+/// The `getaddrinfo()` uprobes, attached to the system's C library for as long as this lives. Programs linked to
+/// another C library (a container's, a static binary) aren't seen.
+pub struct Resolutions {
+    events: RingBuf<MapData>,
+    _ebpf: Ebpf,
+}
+
+impl Resolutions {
+    /// Loads the programs and attaches them to `getaddrinfo()` of the system's C library.
+    pub fn load() -> Result<Self, Error> {
+        let libc = libc_path().ok_or(Error::Missing("C library (libc.so.6)"))?;
+        let mut ebpf = Ebpf::load(NAMES)?;
+        for program in ["on_getaddrinfo", "on_getaddrinfo_return"] {
+            let probe: &mut UProbe = ebpf
+                .program_mut(program)
+                .ok_or(Error::Missing("a getaddrinfo program"))?
+                .try_into()
+                .map_err(|source| Error::Program {
+                    program: "getaddrinfo",
+                    source,
+                })?;
+            probe.load().map_err(|source| Error::Program {
+                program: "getaddrinfo",
+                source,
+            })?;
+            probe
+                .attach(["getaddrinfo"], &libc, UProbeScope::AllProcesses)
+                .map_err(|source| Error::Program {
+                    program: "getaddrinfo",
+                    source,
+                })?;
+        }
+        let map = ebpf
+            .take_map("resolutions")
+            .ok_or(Error::Missing("resolutions"))?;
+        let events = RingBuf::try_from(map).map_err(|source| Error::Map {
+            map: "resolutions",
+            source,
+        })?;
+        Ok(Self {
+            events,
+            _ebpf: ebpf,
+        })
+    }
+
+    /// The descriptor that becomes readable when resolutions wait (for `poll`).
+    #[must_use]
+    pub fn fd(&self) -> std::os::fd::BorrowedFd<'_> {
+        std::os::fd::AsFd::as_fd(&self.events)
+    }
+
+    /// Every resolution waiting, given to `each`.
+    pub fn drain(&mut self, mut each: impl FnMut(Resolved)) {
+        while let Some(item) = self.events.next() {
+            if let Some(resolved) = Resolved::decode(&item) {
+                each(resolved);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::net::{Ipv4Addr, Ipv6Addr};
@@ -279,6 +417,29 @@ mod tests {
         let bytes = key.encode();
         assert_eq!(bytes[5], AF_INET6);
         assert_eq!(&bytes[12..], &Ipv6Addr::LOCALHOST.octets());
+    }
+
+    #[test]
+    fn resolutions_decode_the_c_layout() {
+        let mut bytes = [0_u8; RESOLVED_LEN];
+        bytes[0..8].copy_from_slice(&5_u64.to_ne_bytes());
+        bytes[8..12].copy_from_slice(&42_u32.to_ne_bytes());
+        bytes[12..16].copy_from_slice(&2_u32.to_ne_bytes());
+        bytes[16] = AF_INET;
+        bytes[17] = AF_INET6;
+        bytes[24..28].copy_from_slice(&[203, 0, 113, 9]);
+        bytes[40..56].copy_from_slice(&Ipv6Addr::LOCALHOST.octets());
+        bytes[152..167].copy_from_slice(b"api.example.com");
+        let resolved = Resolved::decode(&bytes).unwrap();
+        assert_eq!((resolved.pid, resolved.start_boottime), (42, 5));
+        assert_eq!(resolved.name, "api.example.com");
+        assert_eq!(
+            resolved.addresses,
+            [
+                IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9)),
+                IpAddr::V6(Ipv6Addr::LOCALHOST)
+            ]
+        );
     }
 
     #[test]

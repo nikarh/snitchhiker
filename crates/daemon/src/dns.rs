@@ -76,7 +76,9 @@ pub fn parse_answer(message: &[u8]) -> Option<Answer> {
     })
 }
 
-fn normalize(name: &str) -> String {
+/// A name as the maps keep it: lowercase, without the trailing dot.
+#[must_use]
+pub fn normalize(name: &str) -> String {
     name.trim_end_matches('.').to_ascii_lowercase()
 }
 
@@ -111,6 +113,19 @@ pub struct Names {
 impl Names {
     /// Remembers an answer received by process `pid` (0: unknown) at `now_ms`.
     pub fn learn(&mut self, pid: u32, answer: &Answer, now_ms: u64) {
+        self.remember(pid, answer, now_ms, true);
+    }
+
+    /// Remembers what process `pid` says it resolved (libc's `getaddrinfo()`, read from its own memory): for its own
+    /// connections only. Another process's connections to these addresses aren't named by it, so a process can't
+    /// name addresses for others.
+    pub fn learn_own(&mut self, pid: u32, answer: &Answer, now_ms: u64) {
+        if pid != 0 {
+            self.remember(pid, answer, now_ms, false);
+        }
+    }
+
+    fn remember(&mut self, pid: u32, answer: &Answer, now_ms: u64, for_everyone: bool) {
         self.clock += 1;
         for &(address, ttl) in &answer.addresses {
             let keep = u64::try_from(ttl.max(MIN_KEEP).as_millis()).unwrap_or(u64::MAX);
@@ -125,6 +140,9 @@ impl Names {
                 let entry = self.by_process.entry((pid, address)).or_insert_with(fresh);
                 entry.add(&answer.name, expires);
                 entry.used = clock;
+            }
+            if !for_everyone {
+                continue;
             }
             let entry = self.by_address.entry(address).or_insert_with(fresh);
             entry.add(&answer.name, expires);
@@ -249,6 +267,22 @@ mod tests {
         assert_eq!(&*names.lookup(20, address, 1)[0], "theirs.test");
         // A process that resolved nothing gets the most recent name for the address.
         assert_eq!(&*names.lookup(30, address, 1)[0], "theirs.test");
+    }
+
+    #[test]
+    fn what_a_process_says_it_resolved_names_its_own_connections_only() {
+        let mut names = Names::default();
+        let address: IpAddr = "198.51.100.7".parse().unwrap();
+        let said = Answer {
+            name: Arc::from("bank.test"),
+            addresses: vec![(address, Duration::from_secs(1))],
+        };
+        names.learn_own(10, &said, 0);
+        assert_eq!(&*names.lookup(10, address, 1)[0], "bank.test");
+        assert!(names.lookup(20, address, 1).is_empty());
+        // Unknown processes say nothing.
+        names.learn_own(0, &said, 0);
+        assert!(names.lookup(20, address, 1).is_empty());
     }
 
     #[test]

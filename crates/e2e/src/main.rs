@@ -319,6 +319,10 @@ const SCENARIOS: &[Scenario] = &[
         names::names_from_systemd_resolved,
     ),
     (
+        "names/names-from-getaddrinfo",
+        names::names_from_getaddrinfo,
+    ),
+    (
         "containers/a-bridged-containers-traffic-is-decided-by-its-program",
         containers::a_bridged_containers_traffic_is_decided_by_its_program,
     ),

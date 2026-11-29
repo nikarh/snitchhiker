@@ -224,3 +224,72 @@ pub fn names_from_systemd_resolved() -> Result<(), String> {
         &format!("{resolved}\n{connected}\n{events}"),
     )
 }
+
+/// A name libc reads from `/etc/hosts` itself crosses no network and no resolver: only `getaddrinfo()`'s uprobes see
+/// it, in the process, before it connects. A host rule then decides the connection; another process connecting to the
+/// address without resolving the name isn't named by it.
+pub fn names_from_getaddrinfo() -> Result<(), String> {
+    const LIBC_NAME: &str = "libc.snitchhiker.test";
+    const LIBC_ADDRESS: &str = "127.0.0.13";
+    let hosts = std::fs::read_to_string("/etc/hosts").map_err(|e| e.to_string())?;
+    let line = format!("{LIBC_ADDRESS} {LIBC_NAME}\n");
+    if !hosts.contains(&line) {
+        std::fs::write("/etc/hosts", format!("{hosts}{line}")).map_err(|e| e.to_string())?;
+    }
+    // Without resolved (masked: asking it would start it again), glibc answers from /etc/hosts itself: no monitor
+    // tells of the name.
+    let _ = crate::util::run(
+        "systemctl",
+        &["mask", "--runtime", "--now", "systemd-resolved"],
+    );
+    let (_listener, port) = listen(LIBC_ADDRESS)?;
+    let mut daemon = Running::start("libc-names", "mode = \"enforce\"\nno_match = \"deny\"\n")?;
+    daemon.cli(&[
+        "rules",
+        "add",
+        "allow",
+        "--exe",
+        "glob:/usr/bin/python3*",
+        "--host",
+        LIBC_NAME,
+        "--port",
+        &port.to_string(),
+        "--name",
+        "python to the name in /etc/hosts",
+    ])?;
+    thread::sleep(Duration::from_millis(300));
+    let connect = |target: &str| -> Result<String, String> {
+        let script = format!(
+            "import socket\ntry:\n    socket.create_connection(('{target}', {port}), timeout=2)\n    print('connected')\nexcept OSError as e:\n    print('failed', e)"
+        );
+        let output = Command::new("runuser")
+            .args(["-u", "mallory", "--", "python3", "-c", &script])
+            .output()
+            .map_err(|e| e.to_string())?;
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    };
+    let named = connect(LIBC_NAME)?;
+    let unnamed = connect(LIBC_ADDRESS)?;
+    thread::sleep(Duration::from_millis(500));
+    let events = daemon.cli(&["events", "--limit", "20"])?;
+    daemon.stop()?;
+    let _ = crate::util::run("systemctl", &["unmask", "--runtime", "systemd-resolved"]);
+    let found = format!("named: {named}unnamed: {unnamed}{events}");
+    check(
+        named.contains("connected"),
+        "a connection to a name libc resolved wasn't decided by the host rule",
+        &found,
+    )?;
+    check(
+        !unnamed.contains("connected"),
+        "another process's connection to the address took the name the first one resolved",
+        &found,
+    )?;
+    check(
+        events
+            .lines()
+            .any(|l| l.contains(&format!("{LIBC_NAME}:{port}"))),
+        "the history doesn't show the name libc resolved",
+        &events,
+    )
+}

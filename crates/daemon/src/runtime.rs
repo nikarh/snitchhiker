@@ -102,7 +102,7 @@ pub struct Shared {
     pub alert_rules_changed: AtomicU64,
     pub rules: ArcSwap<RuleSet>,
     attribution: Attribution,
-    names: RwLock<Names>,
+    pub(crate) names: RwLock<Names>,
     pub(crate) netns: u32,
     pub(crate) host: HostNamespaces,
     events: SyncSender<Event>,
@@ -289,6 +289,8 @@ impl Daemon {
                     .unwrap_or_else(PoisonError::into_inner)
                     .learn(0, answer, now_ms());
             })?;
+            // Names programs resolve through libc, known before they connect.
+            crate::libc_names::spawn(Arc::clone(&self.shared))?;
         }
         self.watch_agents(agents);
         crate::router::Router::spawn(&self.shared)?;
