@@ -35,6 +35,10 @@ const NFQA_IFINDEX_INDEV: u16 = 5;
 const NFQA_IFINDEX_OUTDEV: u16 = 6;
 const NFQA_HWADDR: u16 = 9;
 const NFQA_PAYLOAD: u16 = 10;
+const NFQA_CT: u16 = 11;
+// In NFQA_CT: the connection's mark, and which of its bits to change.
+const CTA_MARK: u16 = 8;
+const CTA_MARK_MASK: u16 = 21;
 const NFQA_UID: u16 = 16;
 const NFQA_GID: u16 = 17;
 
@@ -43,6 +47,12 @@ const NF_ACCEPT: u32 = 1;
 
 /// Enough of a packet for its IP and transport headers (and IPv6 extension headers in front of them).
 pub const HEADERS: u32 = 256;
+/// What the deciding queues copy of a packet: the headers and the start of a connection's first data, where a TLS
+/// ClientHello's server name or an HTTP request's host is (the rest of a larger segment is cut off).
+pub const START: u32 = 4096;
+/// The connection mark bit of connections waiting for their first data to be named (`NFQA_CT` in verdicts sets and
+/// clears it; the table queues their packets while it is set).
+pub const AWAITING_NAME: u32 = 0x0040_0000;
 /// Packets the kernel holds for a queue before it drops new ones (never letting them through: see [`Queue::bind`]).
 const MAX_LENGTH: u32 = 4096;
 /// The socket's receive buffer. `SO_RCVBUF` is capped at `net.core.rmem_max`, so `SO_RCVBUFFORCE` is tried first.
@@ -181,7 +191,17 @@ impl Queue {
 
     /// Decides what happens to a held packet.
     pub fn verdict(&mut self, id: u32, verdict: Verdict) -> io::Result<()> {
-        encode_verdict(&mut self.send, self.number, id, verdict);
+        self.verdict_marking(id, verdict, None)
+    }
+
+    /// A verdict that also changes the connection's mark: `(value, mask)`, the bits of `mask` set as in `value`.
+    pub fn verdict_marking(
+        &mut self,
+        id: u32,
+        verdict: Verdict,
+        mark: Option<(u32, u32)>,
+    ) -> io::Result<()> {
+        encode_verdict_marking(&mut self.send, self.number, id, verdict, mark);
         self.socket.send(self.send.bytes(), 0)?;
         Ok(())
     }
@@ -202,7 +222,17 @@ impl VerdictWriter {
     }
 
     pub fn verdict(&mut self, id: u32, verdict: Verdict) -> io::Result<()> {
-        encode_verdict(&mut self.buffer, self.number, id, verdict);
+        self.verdict_marking(id, verdict, None)
+    }
+
+    /// A verdict that also changes the connection's mark: `(value, mask)`, the bits of `mask` set as in `value`.
+    pub fn verdict_marking(
+        &mut self,
+        id: u32,
+        verdict: Verdict,
+        mark: Option<(u32, u32)>,
+    ) -> io::Result<()> {
+        encode_verdict_marking(&mut self.buffer, self.number, id, verdict, mark);
         // One write is one datagram: one netlink message.
         let written = (&self.socket).write(self.buffer.bytes())?;
         if written == self.buffer.bytes().len() {
@@ -272,6 +302,18 @@ pub fn parse(buffer: &[u8]) -> impl Iterator<Item = Packet<'_>> {
 
 /// Writes the verdict message for one packet.
 pub fn encode_verdict(writer: &mut Writer, queue: u16, id: u32, verdict: Verdict) {
+    encode_verdict_marking(writer, queue, id, verdict, None);
+}
+
+/// Writes the verdict message for one packet, changing its connection's mark too: `(value, mask)`. Without conntrack's
+/// netlink support in the kernel (`nf_conntrack_netlink`, see [`load_conntrack_netlink`]) the mark is left alone.
+pub fn encode_verdict_marking(
+    writer: &mut Writer,
+    queue: u16,
+    id: u32,
+    verdict: Verdict,
+    mark: Option<(u32, u32)>,
+) {
     writer.clear();
     let message = writer.begin(
         (NFNL_SUBSYS_QUEUE << 8) | NFQNL_MSG_VERDICT,
@@ -288,7 +330,36 @@ pub fn encode_verdict(writer: &mut Writer, queue: u16, id: u32, verdict: Verdict
     let [c0, c1, c2, c3] = code.to_be_bytes();
     let [i0, i1, i2, i3] = id.to_be_bytes();
     writer.attribute(NFQA_VERDICT_HDR, &[c0, c1, c2, c3, i0, i1, i2, i3]);
+    if let Some((value, mask)) = mark {
+        let ct = writer.nest(NFQA_CT);
+        writer.u32_be(CTA_MARK, value);
+        writer.u32_be(CTA_MARK_MASK, mask);
+        writer.end(ct);
+    }
     writer.finish(message);
+}
+
+/// Asks conntrack's netlink subsystem for its statistics, which loads it (`nf_conntrack_netlink`) when it isn't: the
+/// kernel then reads connection marks in verdicts ([`encode_verdict_marking`]). The answer itself doesn't matter.
+pub fn load_conntrack_netlink() -> io::Result<()> {
+    const NFNL_SUBSYS_CTNETLINK: u16 = 1;
+    const IPCTNL_MSG_CT_GET_STATS: u16 = 5;
+    let mut socket = RawSocket::new(NETLINK_NETFILTER)?;
+    socket.bind_auto()?;
+    socket.connect(&SocketAddr::new(0, 0))?;
+    let mut writer = Writer::new();
+    let message = writer.begin(
+        (NFNL_SUBSYS_CTNETLINK << 8) | IPCTNL_MSG_CT_GET_STATS,
+        NLM_F_ACK,
+        1,
+        AF_UNSPEC,
+        0,
+    );
+    writer.finish(message);
+    socket.send(writer.bytes(), 0)?;
+    let mut reply = Vec::with_capacity(4096);
+    socket.recv(&mut reply, 0)?;
+    Ok(())
 }
 
 fn be_u32(value: &[u8]) -> Option<u32> {

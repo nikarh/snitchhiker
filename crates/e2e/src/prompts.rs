@@ -40,7 +40,7 @@ fn output(child: Child) -> Result<String, String> {
 }
 
 /// A client of the admin socket, subscribed to prompts.
-fn listening() -> Result<Client, String> {
+pub(crate) fn listening() -> Result<Client, String> {
     let mut client = Client::connect(Path::new(ADMIN_SOCKET), "e2e", "0")
         .map_err(|e| format!("connecting: {e}"))?;
     client
@@ -53,7 +53,7 @@ fn listening() -> Result<Client, String> {
 }
 
 /// The next prompt notice (resolutions of other prompts are skipped).
-fn next_prompt(client: &mut Client) -> Result<v1::Prompt, String> {
+pub(crate) fn next_prompt(client: &mut Client) -> Result<v1::Prompt, String> {
     loop {
         let notice = client
             .notice()

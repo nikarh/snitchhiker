@@ -92,6 +92,10 @@ pub struct Config {
     /// Learn the names of addresses from the DNS answers processes receive (on the queue after the deciding ones),
     /// so rules can name hosts.
     pub learn_dns: bool,
+    /// Connections to HTTPS and HTTP (TCP ports 443 and 80) and QUIC (UDP port 443) that no DNS answer named and no
+    /// rule decides by their address are decided once their first data names them: TLS's server name, HTTP's
+    /// `Host`. The server sees the TCP handshake before the decision, never data.
+    pub late_names: bool,
     /// Bridges whose forwarded traffic is decided too: containers on bridge networks and VMs on taps send through
     /// them, never through the host's own sockets. Names, or prefixes ending in `*`. Empty: forwarded traffic is left
     /// alone (a router's, for one).
@@ -160,6 +164,7 @@ impl Default for Config {
             queues: 4,
             queue: 0,
             learn_dns: true,
+            late_names: true,
             forward_from: [
                 "docker0", "br-*", "podman*", "cni-*", "virbr*", "lxdbr*", "incusbr*",
             ]

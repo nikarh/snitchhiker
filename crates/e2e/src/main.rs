@@ -12,6 +12,7 @@ mod attribution;
 mod containers;
 mod daemon;
 mod escape;
+mod late;
 mod local_auth;
 mod names;
 mod nftables;
@@ -321,6 +322,22 @@ const SCENARIOS: &[Scenario] = &[
     (
         "names/names-from-getaddrinfo",
         names::names_from_getaddrinfo,
+    ),
+    (
+        "names/tls-connections-are-named-by-their-server-name",
+        late::tls_connections_are_named_by_their_server_name,
+    ),
+    (
+        "names/http-connections-are-named-by-their-host",
+        late::http_connections_are_named_by_their_host,
+    ),
+    (
+        "names/quic-connections-are-named-by-their-initial-packets",
+        late::quic_connections_are_named_by_their_initial_packets,
+    ),
+    (
+        "names/tls-connections-are-asked-about-by-their-server-name",
+        late::tls_connections_are_asked_about_by_their_server_name,
     ),
     (
         "containers/a-bridged-containers-traffic-is-decided-by-its-program",

@@ -43,6 +43,33 @@ pub fn udp_payload<'a>(packet: &'a [u8], headers: &Headers) -> Option<&'a [u8]> 
     packet.get(headers.transport_offset + 8..)
 }
 
+/// The TCP payload of a packet whose headers are `headers` (as much of it as was copied), if it is TCP.
+#[must_use]
+pub fn tcp_payload<'a>(packet: &'a [u8], headers: &Headers) -> Option<&'a [u8]> {
+    if headers.protocol != IPPROTO_TCP || headers.transport_offset == 0 {
+        return None;
+    }
+    let data_offset = usize::from(packet.get(headers.transport_offset + 12)? >> 4) * 4;
+    packet.get(headers.transport_offset + data_offset..)
+}
+
+/// Whether a packet was copied whole: its IP length is what was copied.
+#[must_use]
+pub fn whole(packet: &[u8]) -> bool {
+    let length = match packet.first().map(|b| b >> 4) {
+        Some(4) => packet
+            .get(2..4)
+            .and_then(|b| b.try_into().ok())
+            .map(|b| usize::from(u16::from_be_bytes(b))),
+        Some(6) => packet
+            .get(4..6)
+            .and_then(|b| b.try_into().ok())
+            .map(|b| usize::from(u16::from_be_bytes(b)) + 40),
+        _ => None,
+    };
+    length.is_some_and(|length| length <= packet.len())
+}
+
 /// Reads the headers of a packet starting at its IP header. `None` when it isn't IPv4 or IPv6, or is truncated before
 /// the addresses.
 #[must_use]

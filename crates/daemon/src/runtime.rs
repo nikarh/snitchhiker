@@ -19,7 +19,7 @@ use snitchhiker_ebpf::{Attribution, FlowKey};
 use snitchhiker_netfilter::netlink::{Socket, Writer};
 use snitchhiker_netfilter::nftables::{Table, encode_get_table, encode_install, encode_remove};
 use snitchhiker_netfilter::packet;
-use snitchhiker_netfilter::queue::{Packet, Queue, Verdict};
+use snitchhiker_netfilter::queue::{AWAITING_NAME, Packet, Queue, Verdict};
 use snitchhiker_netfilter::sockdiag::{SockDiag, SocketId};
 use tracing::{debug, error, info, warn};
 
@@ -36,6 +36,9 @@ use crate::process::{HostNamespaces, ProcessCache};
 use crate::prompts::{Broker, Held, Hold, NewPrompt, Pending, PromptKey};
 use crate::store::{Event, Source, Store};
 use snitchhiker_core::engine::OwnedFacts;
+use std::os::fd::AsFd as _;
+
+use crate::late::{Late, Step, Waiting};
 
 /// Events waiting for the writer; beyond this they are dropped (and counted). Allocated up front (128 bytes each):
 /// enough for 300 ms of 50 000 connections a second while the writer commits.
@@ -1135,14 +1138,27 @@ fn own_cgroup() -> Option<snitchhiker_netfilter::nftables::Cgroup> {
 }
 
 /// The deciding queues, bound, with their verdict writers.
+/// Loads conntrack's netlink support, through which verdicts change connection marks (connections waiting for their
+/// names).
+fn load_conntrack_netlink(config: &Config) {
+    if config.late_names
+        && let Err(error) = snitchhiker_netfilter::queue::load_conntrack_netlink()
+    {
+        warn!(%error, "conntrack's netlink support: connections won't wait for their names");
+    }
+}
+
 fn bind_queues(
     config: &Config,
 ) -> Result<(Vec<Queue>, Vec<snitchhiker_netfilter::queue::VerdictWriter>), Error> {
+    load_conntrack_netlink(config);
     let mut queues = Vec::with_capacity(usize::from(config.queues));
     let mut writers = Vec::with_capacity(usize::from(config.queues));
     for offset in 0..config.queues {
         let number = config.queue + offset;
-        let queue = Queue::bind(number).map_err(queue_error(number))?;
+        // The start of a connection's first data too: what names it (`late`).
+        let queue = Queue::bind_copying(number, snitchhiker_netfilter::queue::START)
+            .map_err(queue_error(number))?;
         writers.push(queue.verdict_writer()?);
         queues.push(queue);
     }
@@ -1269,31 +1285,58 @@ fn dns_loop(shared: &Shared, mut queue: Queue) -> Result<(), Error> {
 }
 
 fn decide_loop(shared: &Shared, mut queue: Queue, offset: usize) -> Result<(), Error> {
+    use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
     let mut processes =
         ProcessCache::with_packages(shared.host, Some(Arc::clone(&shared.packages)));
     let mut senders = crate::forward::Senders::default();
-    let mut verdicts: Vec<(u32, Verdict)> = Vec::with_capacity(64);
+    let mut verdicts: Vec<crate::late::Release> = Vec::with_capacity(64);
     let mut rejected: Vec<SocketId> = Vec::with_capacity(8);
     let mut sockdiag: Option<SockDiag> = None;
+    let mut late = Late::new();
     loop {
         verdicts.clear();
         rejected.clear();
-        for packet in queue.receive()? {
-            let (verdict, reject) = decide(
-                shared,
-                &mut processes,
-                &mut senders,
-                &packet,
-                (offset, shared.netns),
-            );
-            // No verdict: the packet waits for a prompt's answer.
-            if let Some(verdict) = verdict {
-                verdicts.push((packet.id, verdict));
+        // While connections wait for their names, packets are waited for only until the soonest is due.
+        let ready = match late.next_deadline() {
+            None => true,
+            Some(due) => {
+                let left = due.saturating_duration_since(Instant::now());
+                let timeout = PollTimeout::try_from(left.as_millis().saturating_add(1))
+                    .unwrap_or(PollTimeout::MAX);
+                let mut fds = [PollFd::new(queue.as_fd(), PollFlags::POLLIN)];
+                match poll(&mut fds, timeout) {
+                    Ok(n) => n > 0,
+                    Err(nix::errno::Errno::EINTR) => false,
+                    Err(error) => return Err(Error::Io(std::io::Error::from(error))),
+                }
             }
-            rejected.extend(reject);
+        };
+        if ready {
+            for packet in queue.receive()? {
+                let decided = decide(
+                    shared,
+                    &mut processes,
+                    &mut senders,
+                    &packet,
+                    (offset, shared.netns),
+                    Some(&mut late),
+                );
+                // No verdict: the packet waits for a prompt's answer, or its connection for a name.
+                if let Some(verdict) = decided.verdict {
+                    verdicts.push((packet.id, verdict, decided.mark));
+                }
+                rejected.extend(decided.reject);
+                verdicts.append(&mut late.released);
+            }
         }
-        for &(id, verdict) in &verdicts {
-            queue.verdict(id, verdict)?;
+        // Connections that waited long enough are decided without a name.
+        for waiting in late.expired(Instant::now()) {
+            let decided = finish(shared, &mut late, waiting, None, None, offset);
+            rejected.extend(decided.reject);
+            verdicts.append(&mut late.released);
+        }
+        for &(id, verdict, mark) in &verdicts {
+            queue.verdict_marking(id, verdict, mark)?;
         }
         // After the drop: the program's socket is closed, so it fails at once instead of retrying.
         for id in &rejected {
@@ -1463,6 +1506,8 @@ fn interface_of(senders: &mut crate::forward::Senders, queued: &Packet<'_>) -> O
 const NF_INET_FORWARD: u8 = 2;
 /// `NF_INET_LOCAL_OUT`: the netfilter hook of packets this host sends.
 const NF_INET_LOCAL_OUT: u8 = 3;
+/// The SYN flag of a TCP header.
+const TCP_SYN: u8 = 0x02;
 
 /// The owner of a forwarded packet's flow, as its sender's namespace recorded it (see [`crate::forward`]).
 fn forwarded_owner(
@@ -1557,11 +1602,12 @@ pub(crate) fn decide(
     senders: &mut crate::forward::Senders,
     queued: &Packet<'_>,
     (queue, netns): (usize, u32),
-) -> (Option<Verdict>, Option<SocketId>) {
+    mut late: Option<&mut Late>,
+) -> Decided {
     shared.decided.fetch_add(1, Ordering::Relaxed);
     let Some(headers) = packet::parse(queued.payload) else {
         // Not IPv4 or IPv6: nothing rules speak about.
-        return (Some(Verdict::Accept), None);
+        return Decided::verdict(Verdict::Accept);
     };
     let key = FlowKey {
         netns,
@@ -1570,13 +1616,18 @@ pub(crate) fn decide(
         destination: headers.destination,
         destination_port: headers.destination_port,
     };
+    if let Some(late) = late.as_deref_mut()
+        && let Some(decided) = step_waiting(shared, late, queued, &headers, &key, queue)
+    {
+        return decided;
+    }
     let (owner, vm) = match owner_of(shared, senders, queued, (&key, headers.source)) {
         Owner::Process(owner) => (Some(owner), None),
         Owner::Tap(tap) => (None, shared.contexts.vm_on_tap(&tap)),
         Owner::Unknown => (None, None),
     };
     if never_decided(shared, owner.map(|o| o.pid), queued, headers.protocol) {
-        return (Some(Verdict::Accept), None);
+        return Decided::verdict(Verdict::Accept);
     }
     let process = owner.and_then(|owner| processes.get(owner.pid, owner.start_boottime));
     let now = now_ms();
@@ -1600,7 +1651,7 @@ pub(crate) fn decide(
     // again here, knowing less, could only contradict that. Until then, the daemon starts deciding inside.
     if helper && let Some((pid, inode)) = container.as_ref().and_then(|c| c.served) {
         if shared.namespaces.is_managed(inode) {
-            return (Some(Verdict::Accept), None);
+            return Decided::verdict(Verdict::Accept);
         }
         shared.namespaces.request(pid, inode);
     }
@@ -1653,19 +1704,261 @@ pub(crate) fn decide(
             .or_else(|| vm.as_ref().map(|v| Arc::clone(&v.key))),
         interface_of(senders, queued),
     );
-    let (action, source, rule) = if let Some(decision) = shared.rules.load().decide(&facts) {
+    decide_connection(shared, late, queued, &headers, (key, queue), &facts, event)
+}
+
+/// A new connection, its facts known: by the rules; else, when its first data can name it, it waits for that; else a
+/// prompt or the policy.
+fn decide_connection(
+    shared: &Shared,
+    late: Option<&mut Late>,
+    queued: &Packet<'_>,
+    headers: &packet::Headers,
+    (key, queue): (FlowKey, usize),
+    facts: &Facts<'_>,
+    event: Event,
+) -> Decided {
+    let tcp_data = headers.protocol == packet::IPPROTO_TCP && headers.tcp_flags & TCP_SYN == 0;
+    let decision = shared.rules.load().decide(facts);
+    // No name, and nothing decides by the address: a connection whose first data names it waits for that.
+    if decision.is_none()
+        && facts.hosts.is_empty()
+        && queued.hook == NF_INET_LOCAL_OUT
+        && shared.config.late_names
+        && let Some(late) = late
+        && let Some(decided) =
+            start_waiting(shared, late, queued, headers, (key, queue), (facts, &event))
+    {
+        return decided;
+    }
+    let (action, source, rule) = if let Some(decision) = decision {
         (decision.action, Source::Rule, Some(decision.rule))
     } else {
         let held = Held {
             queue,
             id: queued.id,
         };
-        match undecided(shared, &facts, &event, held) {
+        match undecided(shared, facts, &event, held) {
             Some(decided) => decided,
-            None => return (None, None),
+            None => return Decided::held(),
         }
     };
-    conclude(shared, &facts, event, &headers, (action, source, rule))
+    let (verdict, reject) = conclude(
+        shared,
+        facts,
+        event,
+        socket_of(headers),
+        (action, source, rule),
+    );
+    Decided {
+        verdict,
+        // A TCP packet that isn't a SYN was queued for its connection's mark (one that waited): clear it.
+        mark: verdict.and_then(|v| Late::clearing(tcp_data, v)),
+        reject,
+    }
+}
+
+/// A packet of a connection that may be waiting for its name (its data, or a TCP packet queued for the connection's
+/// mark): what becomes of it, or `None` when it is to be decided as usual.
+fn step_waiting(
+    shared: &Shared,
+    late: &mut Late,
+    queued: &Packet<'_>,
+    headers: &packet::Headers,
+    key: &FlowKey,
+    queue: usize,
+) -> Option<Decided> {
+    let tcp_data = headers.protocol == packet::IPPROTO_TCP && headers.tcp_flags & TCP_SYN == 0;
+    if !tcp_data && headers.protocol != packet::IPPROTO_UDP {
+        return None;
+    }
+    let data = if tcp_data {
+        packet::tcp_payload(queued.payload, headers)
+    } else {
+        packet::udp_payload(queued.payload, headers)
+    };
+    let seq = tcp_seq(queued.payload, headers);
+    match late.step(key, queued.id, seq, data.unwrap_or_default(), tcp_data) {
+        Step::No => None,
+        Step::Pass => Some(Decided::verdict(Verdict::Accept)),
+        Step::Held => Some(Decided::held()),
+        Step::Done(waiting, name) => {
+            Some(finish(shared, late, waiting, name, Some(queued.id), queue))
+        }
+    }
+}
+
+/// A new connection no name and no rule decides: when its first data can name it (HTTPS, HTTP, QUIC), it waits for
+/// that (`None` otherwise, or when too many wait already).
+fn start_waiting(
+    shared: &Shared,
+    late: &mut Late,
+    queued: &Packet<'_>,
+    headers: &packet::Headers,
+    (key, queue): (FlowKey, usize),
+    (facts, event): (&Facts<'_>, &Event),
+) -> Option<Decided> {
+    if !crate::late::waits(headers.protocol, headers.destination_port) || !late.has_room() {
+        return None;
+    }
+    let begun = (OwnedFacts::of(facts), event.clone(), socket_of(headers));
+    if headers.protocol == packet::IPPROTO_TCP {
+        late.start_tcp(
+            key,
+            begun,
+            queue,
+            tcp_seq(queued.payload, headers),
+            Instant::now(),
+        );
+        return Some(Decided {
+            verdict: Some(Verdict::Accept),
+            mark: Some((AWAITING_NAME, AWAITING_NAME)),
+            reject: None,
+        });
+    }
+    let datagram = packet::udp_payload(queued.payload, headers).unwrap_or_default();
+    match late.start_quic(key, begun, (queue, queued.id), datagram, Instant::now()) {
+        Step::Held => Some(Decided::held()),
+        Step::Done(waiting, name) => {
+            Some(finish(shared, late, waiting, name, Some(queued.id), queue))
+        }
+        Step::No | Step::Pass => None,
+    }
+}
+
+/// What becomes of a queued packet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Decided {
+    /// `None`: it is held (for a prompt, or while its connection waits for a name).
+    pub verdict: Option<Verdict>,
+    /// The connection mark the verdict sets: (value, mask).
+    pub mark: Option<(u32, u32)>,
+    /// The socket to close (a rejected connection's).
+    pub reject: Option<SocketId>,
+}
+
+impl Decided {
+    fn verdict(verdict: Verdict) -> Self {
+        Self {
+            verdict: Some(verdict),
+            mark: None,
+            reject: None,
+        }
+    }
+
+    fn held() -> Self {
+        Self {
+            verdict: None,
+            mark: None,
+            reject: None,
+        }
+    }
+}
+
+/// The socket a packet was sent from.
+fn socket_of(headers: &packet::Headers) -> SocketId {
+    SocketId {
+        protocol: headers.protocol,
+        local: headers.source,
+        local_port: headers.source_port,
+        remote: headers.destination,
+        remote_port: headers.destination_port,
+    }
+}
+
+/// A TCP packet's sequence number (0 for others).
+fn tcp_seq(payload: &[u8], headers: &packet::Headers) -> u32 {
+    if headers.protocol != packet::IPPROTO_TCP || headers.transport_offset == 0 {
+        return 0;
+    }
+    payload
+        .get(headers.transport_offset + 4..headers.transport_offset + 8)
+        .and_then(|b| b.try_into().ok())
+        .map_or(0, u32::from_be_bytes)
+}
+
+/// Decides a connection that waited for its name (`name`, if one came), with what was known of it as it began: by the
+/// rules, else a prompt (holding `current`, the packet that completed it; else the last held) or the policy. The
+/// verdict for `current` is returned; the other packets held get the same, through `late.released` (dropped when a
+/// prompt holds one). A TCP connection not let through is closed: it is established, and would retry in vain.
+fn finish(
+    shared: &Shared,
+    late: &mut Late,
+    waiting: Box<Waiting>,
+    name: Option<Arc<str>>,
+    current: Option<u32>,
+    queue: usize,
+) -> Decided {
+    let now = now_ms();
+    let tcp = waiting.is_tcp();
+    if let Some(name) = &name {
+        // The process's own connections to the address carry the name from now on (its next packets, its next
+        // connections there).
+        shared
+            .names
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .learn_own(
+                waiting.event.pid,
+                &crate::dns::Answer {
+                    name: Arc::clone(name),
+                    addresses: vec![(waiting.facts.address, Duration::ZERO)],
+                },
+                now,
+            );
+    }
+    let hosts: Vec<Arc<str>> = name.iter().cloned().collect();
+    let mut facts = waiting.facts.facts(now);
+    facts.hosts = &hosts;
+    let mut event = waiting.event.clone();
+    event.host = name;
+    event.time_ms = now;
+    let decided_id = current.or_else(|| waiting.held.last().copied());
+    let decision = if let Some(decision) = shared.rules.load().decide(&facts) {
+        Some((decision.action, Source::Rule, Some(decision.rule)))
+    } else if let Some(id) = decided_id {
+        undecided(shared, &facts, &event, Held { queue, id })
+    } else {
+        // Nothing to hold for a prompt: what nobody answered.
+        let policy = shared.policy.load();
+        Some(if asks(shared) {
+            (policy.on_timeout, Source::Timeout, None)
+        } else {
+            (
+                policy_action(policy.no_match, policy.no_client),
+                Source::Policy,
+                None,
+            )
+        })
+    };
+    let Some(decision) = decision else {
+        // A prompt holds the packet decided; the others are dropped (the program sends them again).
+        for &id in waiting.held.iter().filter(|id| Some(**id) != decided_id) {
+            late.released.push((id, Verdict::Drop, None));
+        }
+        late.recycle(waiting);
+        return Decided::held();
+    };
+    let socket = waiting.socket;
+    let (verdict, reject) = conclude(shared, &facts, event, socket, decision);
+    let reject = match verdict {
+        Some(Verdict::Drop) if tcp => Some(socket),
+        _ => reject,
+    };
+    let mark = verdict.and_then(|v| Late::clearing(tcp, v));
+    for &id in &waiting.held {
+        if Some(id) != current
+            && let Some(verdict) = verdict
+        {
+            late.released.push((id, verdict, mark));
+        }
+    }
+    late.recycle(waiting);
+    Decided {
+        verdict: current.and(verdict),
+        mark: current.and(mark),
+        reject,
+    }
 }
 
 /// A decided connection: its verdict by the mode, the history's record, and the socket to close for a rejection.
@@ -1673,7 +1966,7 @@ fn conclude(
     shared: &Shared,
     facts: &Facts<'_>,
     mut event: Event,
-    headers: &packet::Headers,
+    socket: SocketId,
     (action, source, rule): (Action, Source, Option<RuleId>),
 ) -> (Option<Verdict>, Option<SocketId>) {
     let (verdict, source) = match shared.policy.load().mode {
@@ -1701,13 +1994,7 @@ fn conclude(
     {
         shared.dropped_events.fetch_add(1, Ordering::Relaxed);
     }
-    let reject = (verdict == Verdict::Drop && action == Action::Reject).then_some(SocketId {
-        protocol: headers.protocol,
-        local: headers.source,
-        local_port: headers.source_port,
-        remote: headers.destination,
-        remote_port: headers.destination_port,
-    });
+    let reject = (verdict == Verdict::Drop && action == Action::Reject).then_some(socket);
     (Some(verdict), reject)
 }
 

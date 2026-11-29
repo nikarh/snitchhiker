@@ -68,6 +68,10 @@ const NFTA_SOCKET_LEVEL: u16 = 3;
 const NFT_SOCKET_CGROUPV2: u32 = 3;
 const NFTA_CT_KEY: u16 = 2;
 const NFT_CT_STATE: u32 = 0;
+const NFT_CT_DIRECTION: u32 = 1;
+const NFT_CT_MARK: u32 = 3;
+/// `IP_CT_DIR_ORIGINAL`: a packet the connection's initiator sent.
+const CT_DIR_ORIGINAL: u8 = 0;
 const CT_STATE_RELATED: u32 = 1 << 2;
 const CT_STATE_NEW: u32 = 1 << 3;
 
@@ -204,6 +208,18 @@ pub fn encode_install(writer: &mut Writer, table: &Table, sequence: u32) -> Batc
             rule.accept();
         });
     }
+    // The packets of connections waiting for their first data to be named: the connection is decided then. Only those
+    // the program sends: a server on this host answers through this hook too.
+    batch.rule(&table.name, "output", |rule| {
+        rule.meta(NFT_META_L4PROTO);
+        rule.cmp(NFT_CMP_EQ, &[IPPROTO_TCP]);
+        rule.ct(NFT_CT_DIRECTION);
+        rule.cmp(NFT_CMP_EQ, &[CT_DIR_ORIGINAL]);
+        rule.ct(NFT_CT_MARK);
+        rule.bitwise(4, &crate::queue::AWAITING_NAME.to_ne_bytes());
+        rule.cmp(NFT_CMP_NEQ, &0_u32.to_ne_bytes());
+        rule.queue(table);
+    });
     // New TCP connections: packets with only SYN of FIN, SYN, RST and ACK set. `ct state new` would also catch
     // out-of-order packets of established connections.
     batch.rule(&table.name, "output", |rule| {
@@ -748,17 +764,19 @@ mod tests {
                 (nft(NFT_MSG_NEWTABLE), 103),
                 (nft(NFT_MSG_NEWCHAIN), 104),
                 (nft(NFT_MSG_NEWRULE), 105),
+                // The packets of connections waiting for their names.
                 (nft(NFT_MSG_NEWRULE), 106),
                 (nft(NFT_MSG_NEWRULE), 107),
-                (NFNL_MSG_BATCH_END, 108),
+                (nft(NFT_MSG_NEWRULE), 108),
+                (NFNL_MSG_BATCH_END, 109),
             ]
         );
         assert_eq!(
             batch,
             Batch {
                 first: 101,
-                last: 107,
-                next: 109
+                last: 108,
+                next: 110
             }
         );
     }

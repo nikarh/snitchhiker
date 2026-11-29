@@ -345,14 +345,15 @@ fn serve(
         }
         verdicts.clear();
         for packet in queue.receive()? {
-            let (verdict, _) = crate::runtime::decide(
+            let decided = crate::runtime::decide(
                 shared,
                 &mut processes,
                 &mut senders,
                 &packet,
                 (writer, netns),
+                None,
             );
-            if let Some(verdict) = verdict {
+            if let Some(verdict) = decided.verdict {
                 verdicts.push((packet.id, verdict));
             }
         }

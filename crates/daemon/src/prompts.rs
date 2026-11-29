@@ -361,7 +361,10 @@ impl Broker {
                 continue;
             };
             let mut writer = writer.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Err(error) = writer.verdict(held.id, verdict) {
+            // Let through: a connection that waited for its name (`late`) stops being queued.
+            let mark = (verdict == Verdict::Accept)
+                .then_some((0, snitchhiker_netfilter::queue::AWAITING_NAME));
+            if let Err(error) = writer.verdict_marking(held.id, verdict, mark) {
                 warn!(%error, queue = writer.number(), "deciding a held packet");
             }
         }

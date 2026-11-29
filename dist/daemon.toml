@@ -29,6 +29,11 @@ no_match = "ask"
 # Learn the names of addresses from the DNS answers processes receive, so rules can name hosts.
 #learn_dns = true
 
+# Connections to HTTPS and HTTP (TCP 443 and 80) and QUIC (UDP 443) that no DNS answer named (programs resolving over
+# HTTPS themselves, like browsers) and no rule decides by their address wait for their first data to name them (TLS's
+# server name, HTTP's Host), and are decided with that name. The server sees the TCP handshake before the decision.
+#late_names = true
+
 # Bridges whose forwarded traffic is decided too: containers on bridge networks, VMs on taps. Names, or prefixes ending
 # in `*`. Empty: forwarded traffic is left alone (a router's, for one).
 #forward_from = ["docker0", "br-*", "podman*", "cni-*", "virbr*", "lxdbr*", "incusbr*"]
