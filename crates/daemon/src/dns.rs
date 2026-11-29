@@ -19,6 +19,10 @@ use hickory_proto::rr::RData;
 pub const NAMES: usize = 4;
 /// Answers are remembered at least this long, whatever their TTL: programs keep using addresses past it.
 const MIN_KEEP: Duration = Duration::from_secs(600);
+/// What a process itself resolved is remembered at least this long for its own connections: programs keep addresses
+/// they resolved for hours (connection pools, their own caches, Java's). Other processes' connections to the address
+/// take a name for [`MIN_KEEP`] only: the address may be another's since.
+const MIN_KEEP_OWN: Duration = Duration::from_hours(6);
 /// Entries kept in each map before the oldest are dropped.
 const CAPACITY: usize = 65_536;
 
@@ -128,23 +132,32 @@ impl Names {
     fn remember(&mut self, pid: u32, answer: &Answer, now_ms: u64, for_everyone: bool) {
         self.clock += 1;
         for &(address, ttl) in &answer.addresses {
-            let keep = u64::try_from(ttl.max(MIN_KEEP).as_millis()).unwrap_or(u64::MAX);
-            let expires = now_ms.saturating_add(keep);
+            let until = |least: Duration| {
+                now_ms.saturating_add(u64::try_from(ttl.max(least).as_millis()).unwrap_or(u64::MAX))
+            };
             let clock = self.clock;
-            let fresh = || Entry {
+            let fresh = |expires_ms| Entry {
                 names: ArrayVec::new(),
-                expires_ms: expires,
+                expires_ms,
                 used: clock,
             };
             if pid != 0 {
-                let entry = self.by_process.entry((pid, address)).or_insert_with(fresh);
+                let expires = until(MIN_KEEP_OWN);
+                let entry = self
+                    .by_process
+                    .entry((pid, address))
+                    .or_insert_with(|| fresh(expires));
                 entry.add(&answer.name, expires);
                 entry.used = clock;
             }
             if !for_everyone {
                 continue;
             }
-            let entry = self.by_address.entry(address).or_insert_with(fresh);
+            let expires = until(MIN_KEEP);
+            let entry = self
+                .by_address
+                .entry(address)
+                .or_insert_with(|| fresh(expires));
             entry.add(&answer.name, expires);
             entry.used = clock;
         }
@@ -283,6 +296,25 @@ mod tests {
         // Unknown processes say nothing.
         names.learn_own(0, &said, 0);
         assert!(names.lookup(20, address, 1).is_empty());
+    }
+
+    #[test]
+    fn a_process_keeps_what_it_resolved_for_hours_others_for_minutes() {
+        let mut names = Names::default();
+        let address: IpAddr = "198.51.100.7".parse().unwrap();
+        names.learn(
+            10,
+            &Answer {
+                name: Arc::from("pool.test"),
+                addresses: vec![(address, Duration::from_secs(30))],
+            },
+            0,
+        );
+        let hour = 3_600_000;
+        assert_eq!(&*names.lookup(10, address, 5 * hour)[0], "pool.test");
+        assert!(names.lookup(20, address, 5 * hour).is_empty());
+        assert_eq!(&*names.lookup(20, address, 599_000)[0], "pool.test");
+        assert!(names.lookup(10, address, 6 * hour + 1).is_empty());
     }
 
     #[test]
