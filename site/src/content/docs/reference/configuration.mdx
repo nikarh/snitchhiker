@@ -98,6 +98,10 @@ Rule files root keeps, read at start and on reload, shown to clients as locked (
 
 Learn the names of addresses from the DNS answers processes receive, so `host` conditions work ([How it works](/internals/how-it-works/#names)). Default `true`. Without it, rules can only name addresses and networks.
 
+### `late_names`
+
+Name connections by their first data when nothing else did. A new connection to HTTPS or HTTP (TCP port 443 or 80) or QUIC (UDP port 443) that has no name, and that no rule decides by its address, waits for its first data: the server name of its TLS ClientHello (or its QUIC Initial packets), or its HTTP `Host`. It is decided then, with that name. This names the connections of programs that resolve over HTTPS themselves, such as browsers using DNS over HTTPS. The server sees the TCP handshake before the decision, never data ([How it works](/internals/how-it-works/#names)). Default `true`.
+
 ### `forward_from`
 
 Bridges whose forwarded traffic is decided too. Containers on bridge networks and VMs on taps don't send through the host's own sockets: their packets are forwarded from the bridge, and Snitchhiker finds the program in the container that sent each one. Names, or prefixes ending in `*`. Default: `["docker0", "br-*", "podman*", "cni-*", "virbr*", "lxdbr*", "incusbr*"]` (Docker, Podman, CNI, libvirt, LXD and Incus). Empty: forwarded traffic is left alone, as on a router whose LAN clients aren't yours to ask about.

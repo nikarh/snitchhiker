@@ -95,7 +95,7 @@ A rule matches on what the kernel says about a connection, not on what the proce
 - **The program** is the executable the kernel resolved for the process (`/proc/<pid>/exe`), read when the connection is decided and checked against the process's start time. A process renaming itself, or exec'd with another `argv[0]`, is still its executable.
 - **The user** is the real user id the kernel recorded when the socket was opened.
 - **The context** compares the process's namespaces with the host's. A user can only make a mount namespace (where an allowed path can be bind-mounted over with anything) inside a user namespace of their own; a process in a user or process namespace that isn't the host's is in a container, and host rules don't apply to it. Mount namespaces made with privileges, as systemd makes for the services it sandboxes, are the host's.
-- **Host names** are learned only from answers to queries the process (or the local resolver) was seen sending ([Names](/internals/how-it-works/#names)).
+- **Host names** come from answers to queries the process (or the local resolver) was seen sending, which name any process's connections to the address ([Names](/internals/how-it-works/#names)). What a process says itself (what it resolved through libc, the server name in its own connection's first data) names that process's connections only: it can't name addresses for others. It can, though, claim any name for its own connection: a rule naming a host for a program trusts that program's word on where it connects, as any firewall reading names does. Rules that must hold against a hostile program name addresses (`net`) instead.
 
 ## The escape tests
 

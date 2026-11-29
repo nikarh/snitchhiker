@@ -463,22 +463,31 @@ FROM-scratch container image, which has no libc to link against.
 
 ### 5.3 DNS attribution (ip → host, per process where possible)
 
-- **Sources**, all feeding a per-netns map `ip → {names, first/last seen, which pid asked}` with TTL-based expiry.
-  OpenSnitch's map never expires.
+- **Sources**, all feeding a per-netns map `ip → {names, first/last seen, which pid asked}` with TTL-based expiry
+  (a process's own names at least 6 h, others at least 10 min). OpenSnitch's map never expires.
   1. Sniffed UDP/53 answers (the `input` queue). hickory-proto parses them, as in portcullis.
   2. The systemd-resolved varlink monitor (`io.systemd.Resolve.Monitor.SubscribeQueryResults`).
-  3. libc `getaddrinfo` uprobes, which also give us *which process* resolved the name.
+  3. libc `getaddrinfo` uprobes, which also give us *which process* resolved the name. Read from the process's own
+     memory, so its names count for its own connections only.
+  4. The connection's first data (`late_names`): see below.
+  - A connection decided before its name came (resolved's monitor reports alongside the program connecting) is
+    recorded with a name that comes within 250 ms.
 - **Matching order** for `dest.host` rules:
   1. the name this process resolved;
   2. any name recently resolved for that IP;
   3. no name. The rule doesn't match, and the prompt shows the IP plus reverse DNS for display only.
-- **DoH/DoT and apps with their own resolvers** (browsers, Go static binaries) are invisible to all three sources.
-  Planned mitigation for [M10](#m10-later--nice-to-have): an optional *late verdict on TLS SNI*:
-  - accept the SYN;
-  - queue the first payload packet of TCP/443 flows whose name is unknown;
-  - read the ClientHello SNI;
-  - decide then, killing the socket on deny.
-  - ECH defeats this. Documented.
+- **DoH/DoT and apps with their own resolvers** (browsers, Go static binaries) are invisible to the other sources.
+  The *late verdict* (on by default, `late_names`) names them by their first data, for connections no name and no
+  rule by address decides:
+  - TCP to 443 and 80: accept the SYN with a connection mark (set in the verdict, `NFQA_CT`); queue the marked
+    connection's packets the program sends; hold its first data until the ClientHello's SNI (or HTTP's `Host`) is
+    read, across segments; decide then, clearing the mark, killing the socket when not let through. Nothing sent
+    within 10 s: decided without a name.
+  - QUIC (UDP 443): decrypt the client's Initial packets (keys from the DCID, RFC 9001; versions 1 and 2) and hold
+    them until their CRYPTO frames give the SNI, at most 0.5 s.
+  - Per deciding thread, no locks (a flow's packets go to one queue); the found name names the process's own
+    connections to the address from then on.
+  - ECH defeats this (the outer name is the provider's). Documented.
 
 ### 5.4 Decision pipeline
 
@@ -2350,6 +2359,11 @@ Early because the user's own coding agents benefit immediately. It needs the pro
   - [x] A warning while the node enforces without asking about unmatched connections.
   - [x] The Rules page drawn cheaply: the folder tree worked out when the rules change and virtualized, rows copy
         nothing, the folder order and paths no longer quadratic in the folders.
+- [x] **Names as OpenSnitch finds them, and more** ([§5.3](#53-dns-attribution-ip--host-per-process-where-possible))
+  - [x] Events named by names that come just after their connection (resolved's monitor racing the program).
+  - [x] `getaddrinfo` uprobes, for the process's own connections only.
+  - [x] The late verdict: TLS SNI, HTTP `Host`, QUIC Initial packets; e2e for each and for prompts.
+  - [x] A process's own names kept 6 h.
 - [x] Remote access as a package and service of its own (decision 0016): `snitchhiker-remote` holds the iroh
       endpoint, as an unprivileged user beside the daemon, and hands it streams as file descriptors; the desktop app
       starts it as a helper. The daemon and the desktop app no longer link iroh, and a machine managed only locally
@@ -2359,7 +2373,7 @@ Early because the user's own coding agents benefit immediately. It needs the pro
 ### M10. Later / nice-to-have
 
 - [ ] Fast path: an eBPF `cgroup/connect*` verdict cache, or nft verdict sets, for known flows.
-- [ ] TLS SNI late-verdict mode for DoH/DoT apps.
+- [x] TLS SNI late-verdict mode for DoH/DoT apps (with HTTP's `Host` and QUIC's Initial packets).
 - [ ] VMs bridged directly onto the LAN (`bridge`-family table).
 - [ ] Kubernetes identity through CRI (containerd, CRI-O) for k3s and kind.
 - [ ] GeoIP/ASN enrichment (local DB, opt-in).
