@@ -45,6 +45,10 @@ const EVENT_QUEUE: usize = 16_384;
 pub const BATCH: usize = 8192;
 /// How long the writer waits to fill a batch.
 const BATCH_WAIT: Duration = Duration::from_millis(100);
+/// How long after its connection an event without a name waits to be written, for a name that comes just after the
+/// connection was decided (systemd-resolved's monitor tells of an answer from its cache alongside the program
+/// connecting).
+const NAME_GRACE: Duration = Duration::from_millis(250);
 /// How much of a DNS answer is copied: a whole UDP answer, as large as resolvers send without EDNS tricks.
 const DNS_COPY: u32 = 4096;
 const DNS_PORT: u16 = 53;
@@ -2021,6 +2025,34 @@ fn check_losses(shared: &Shared, store: &Store, seen: &mut (u64, u64)) {
     *seen = (dropped, queued.max(seen.1));
 }
 
+/// Names the events decided without one, when a name for their address has come since; those still without one and
+/// younger than [`NAME_GRACE`] are taken out of `batch` into `late`, to wait for the next batch. Order is kept.
+fn name_late(names: &Names, batch: &mut Vec<Event>, late: &mut Vec<Event>, now_ms: u64) {
+    let grace = u64::try_from(NAME_GRACE.as_millis()).unwrap_or(0);
+    for event in batch.iter_mut().filter(|e| e.host.is_none()) {
+        event.host = names
+            .lookup(event.pid, event.address, now_ms)
+            .first()
+            .cloned();
+    }
+    late.extend(batch.extract_if(.., |e| {
+        e.host.is_none() && e.time_ms.saturating_add(grace) > now_ms
+    }));
+}
+
+/// How long the writer waits for events: until the oldest event waiting for a name is to be written, at most
+/// [`BYTES_EVERY`].
+fn late_wait(late: &[Event]) -> Duration {
+    late.iter()
+        .map(|e| e.time_ms)
+        .min()
+        .map_or(BYTES_EVERY, |oldest| {
+            let grace = u64::try_from(NAME_GRACE.as_millis()).unwrap_or(0);
+            Duration::from_millis(oldest.saturating_add(grace).saturating_sub(now_ms()))
+                .min(BYTES_EVERY)
+        })
+}
+
 fn write_loop(shared: &Shared, store: &crate::locked::Locked, events: &Receiver<Event>) {
     let mut batch = Vec::with_capacity(BATCH);
     let mut engine = crate::alerts::Engine::default();
@@ -2032,9 +2064,11 @@ fn write_loop(shared: &Shared, store: &crate::locked::Locked, events: &Receiver<
     let mut last_bytes = Instant::now();
     let mut counted: HashMap<u64, (u64, u64)> = HashMap::new();
     let mut changed: Vec<(u64, u64, u64)> = Vec::new();
+    // Events without a name yet, waiting out NAME_GRACE.
+    let mut late: Vec<Event> = Vec::new();
     loop {
         batch.clear();
-        match events.recv_timeout(BYTES_EVERY) {
+        match events.recv_timeout(late_wait(&late)) {
             Ok(event) => batch.push(event),
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return,
@@ -2046,6 +2080,13 @@ fn write_loop(shared: &Shared, store: &crate::locked::Locked, events: &Receiver<
                 Ok(event) => batch.push(event),
                 Err(_) => break,
             }
+        }
+        // Those that waited first, in order.
+        late.append(&mut batch);
+        std::mem::swap(&mut batch, &mut late);
+        if batch.iter().any(|e| e.host.is_none()) {
+            let names = shared.names.read().unwrap_or_else(PoisonError::into_inner);
+            name_late(&names, &mut batch, &mut late, now_ms());
         }
         let mut store = store.lock();
         let generation = shared.alert_rules_changed.load(Ordering::Relaxed);
@@ -2108,5 +2149,61 @@ fn write_loop(shared: &Shared, store: &crate::locked::Locked, events: &Receiver<
                 error!(%error, "pruning rollups");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dns::Answer;
+    use std::net::IpAddr;
+
+    fn event(time_ms: u64, address: &str, host: Option<&str>) -> Event {
+        Event {
+            time_ms,
+            exe: Arc::from("/usr/bin/curl"),
+            host: host.map(Arc::from),
+            uid: 1000,
+            pid: 7,
+            protocol: 6,
+            address: address.parse().unwrap(),
+            port: 443,
+            context: 0,
+            action: Action::Allow,
+            source: Source::Rule,
+            rule: None,
+            cookie: None,
+            container: None,
+            interface: None,
+        }
+    }
+
+    #[test]
+    fn events_are_named_by_names_learned_after_their_connection() {
+        let mut names = Names::default();
+        // The name comes after the connection was decided (resolved's monitor, from its cache).
+        names.learn(
+            0,
+            &Answer {
+                name: Arc::from("api.example.com"),
+                addresses: vec![("203.0.113.9".parse().unwrap(), Duration::from_secs(60))],
+            },
+            1_000,
+        );
+        let mut batch = vec![
+            event(900, "203.0.113.9", None),
+            event(900, "198.51.100.1", None),
+            event(500, "198.51.100.2", None),
+            event(900, "198.51.100.3", Some("kept.example")),
+        ];
+        let mut late = Vec::new();
+        name_late(&names, &mut batch, &mut late, 1_000);
+        let hosts: Vec<_> = batch.iter().map(|e| e.host.as_deref()).collect();
+        // Named now; too old to wait any longer, written without one; already named. In order.
+        assert_eq!(hosts, [Some("api.example.com"), None, Some("kept.example")]);
+        assert_eq!(batch[1].address, "198.51.100.2".parse::<IpAddr>().unwrap());
+        // Young and without a name: it waits for the next batch.
+        assert_eq!(late.len(), 1);
+        assert_eq!(late[0].address, "198.51.100.1".parse::<IpAddr>().unwrap());
     }
 }
