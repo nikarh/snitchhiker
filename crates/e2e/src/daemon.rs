@@ -1747,8 +1747,8 @@ pub fn alerts_reach_the_webhook_signed() -> Result<(), String> {
             .collect::<Vec<_>>()
     );
     let expected = |body: &[u8]| {
-        let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, b"s3cret");
-        let tag = ring::hmac::sign(&key, body);
+        let key = aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA256, b"s3cret");
+        let tag = aws_lc_rs::hmac::sign(&key, body);
         let hex = tag.as_ref().iter().fold(String::new(), |mut hex, b| {
             use std::fmt::Write as _;
             let _ = write!(hex, "{b:02x}");

@@ -1,8 +1,8 @@
 //! Web Push message encryption (RFC 8291, with the `aes128gcm` content coding of RFC 8188), for `UnifiedPush`
 //! endpoints: the push server only carries ciphertext, readable by the device that made the keys.
 
-use ring::rand::{SecureRandom, SystemRandom};
-use ring::{aead, agreement, hkdf};
+use aws_lc_rs::rand::{SecureRandom, SystemRandom};
+use aws_lc_rs::{aead, agreement, hkdf};
 
 /// The device's keys, as it registered them.
 pub struct Keys<'a> {
@@ -55,12 +55,16 @@ pub fn encrypt(keys: &Keys<'_>, plaintext: &[u8]) -> Result<Vec<u8>, Error> {
 
     let peer = agreement::UnparsedPublicKey::new(&agreement::ECDH_P256, keys.p256dh);
     let mut ikm = [0_u8; 32];
-    agreement::agree_ephemeral(ephemeral, &peer, |secret| {
-        // IKM = HKDF(auth, ecdh_secret, "WebPush: info" || 0 || ua_public || as_public, 32)
-        let prk = hkdf::Salt::new(hkdf::HKDF_SHA256, keys.auth).extract(secret);
-        expand(&prk, &[b"WebPush: info\0", keys.p256dh, public], &mut ikm)
-    })
-    .map_err(|_| Error("the device's public key"))??;
+    agreement::agree_ephemeral(
+        ephemeral,
+        peer,
+        Error("the device's public key"),
+        |secret| {
+            // IKM = HKDF(auth, ecdh_secret, "WebPush: info" || 0 || ua_public || as_public, 32)
+            let prk = hkdf::Salt::new(hkdf::HKDF_SHA256, keys.auth).extract(secret);
+            expand(&prk, &[b"WebPush: info\0", keys.p256dh, public], &mut ikm)
+        },
+    )?;
 
     let prk = hkdf::Salt::new(hkdf::HKDF_SHA256, &salt).extract(&ikm);
     let mut cek = [0_u8; 16];
@@ -109,9 +113,10 @@ mod tests {
         let mut record = body[21 + id_len..].to_vec();
         let peer = agreement::UnparsedPublicKey::new(&agreement::ECDH_P256, sender);
         let mut ikm = [0_u8; 32];
-        agreement::agree_ephemeral(private, &peer, |secret| {
+        agreement::agree_ephemeral(private, peer, (), |secret| {
             let prk = hkdf::Salt::new(hkdf::HKDF_SHA256, auth).extract(secret);
             expand(&prk, &[b"WebPush: info\0", p256dh, sender], &mut ikm).unwrap();
+            Ok(())
         })
         .unwrap();
         let prk = hkdf::Salt::new(hkdf::HKDF_SHA256, salt).extract(&ikm);

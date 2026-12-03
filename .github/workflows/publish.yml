@@ -102,6 +102,10 @@ jobs:
           sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends musl-tools
           rustup target add "$TARGET"
           export "CC_${TARGET//-/_}=musl-gcc"
+          # musl-gcc searches musl's headers only; aws-lc (the TLS crypto) includes the kernel's linux/random.h.
+          kernel=$(mktemp -d)
+          ln -s /usr/include/linux /usr/include/asm-generic "/usr/include/$(gcc -print-multiarch)/asm" "$kernel/"
+          export "CFLAGS_${TARGET//-/_}=-idirafter $kernel"
           cargo build --locked --profile dist --target "$TARGET" -p snitchhiker-relay
           mkdir -p relay
           cp "target/$TARGET/dist/snitchhiker-relay" relay/

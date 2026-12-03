@@ -1074,7 +1074,8 @@ Devices page. Each prompt shows a countdown, and:
   - automatic fallback to relaying, with end-to-end encryption kept.
   - It replaces "P2P with relay fallback" that we would otherwise build ourselves.
 - ALPN `snitchhiker/<major>` ([§8.6](#86-protocol-versioning)). The daemon accepts only paired device keys (and pairing attempts with a valid token).
-- Use the `ring` crypto provider (aws-lc needs cmake and a C build, which slows builds).
+- Use the `aws-lc-rs` crypto provider, for post-quantum key exchange (X25519MLKEM768)
+  ([decision 0020](decisions/0020-aws-lc-rs.md); `ring` was the first choice, for quicker builds).
 - **LAN discovery.** Optional mDNS discovery of nodes, so a phone on the same Wi-Fi connects directly even with no
   relay reachable.
 - **Relays:** the user's own `snitchhiker-relay` deployment(s) are configured by URL. n0's public relays are
@@ -2486,7 +2487,7 @@ policy is drop.
 | DNS parsing | hickory-proto | (as portcullis) | |
 | Storage | rusqlite (bundled) | 0.42.0 | WAL, a single writer thread. DuckDB rejected (heavy C++ build, large binary, overkill for this). |
 | D-Bus / polkit | zbus, zbus_polkit | 6.3.0 / 6.0.0 | Pure Rust; pidfd subject. |
-| P2P transport | iroh, iroh-relay | 1.4.1 (1.0 since 2026-06) | Ed25519 endpoint ids, hole punching, relay fallback; use the `ring` TLS provider. |
+| P2P transport | iroh, iroh-relay | 1.4.1 (1.0 since 2026-06) | Ed25519 endpoint ids, hole punching, relay fallback; use the `aws-lc-rs` TLS provider (decision 0020). |
 | Protocol | prost (protobuf) | 0.14.6 | Kotlin never sees wire bytes (UniFFI). |
 | Mobile bindings | uniffi, cargo-ndk | 0.32.2 / 4.1.2 | Mozilla-proven; async → suspend. |
 | Desktop UI | gpui-ce, or gpui-pre + gpui-component | 0.3.0 / 0.9.1 | Decided in M0. |

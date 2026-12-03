@@ -19,7 +19,7 @@ no relay: a short code can't carry a URL, and there is no public default (plan Â
   server is untrusted. The node opens it (one attempt, 10 minutes) on the LAN, announced by mDNS, and on its relays.
 - **The device looks** on the LAN (mDNS), and through the relays of the nodes it already knows.
 - **SPAKE2** (RustCrypto's `spake2`, Ed25519 group) with the whole code as the password. The device proves it derived
-  the key (a message sealed with a key derived from it, ChaCha20-Poly1305 from `ring`); only then does the node send
+  the key (a message sealed with a key derived from it, ChaCha20-Poly1305 from `aws-lc-rs`); only then does the node send
   its pairing link, sealed likewise. The device then pairs with the link as usual, so the real node is proven by TLS.
 - **One attempt.** The node takes one connection at the meeting point. A failed proof spends the pairing (the link's
   secret too) and raises an alert. An attacker at the meeting point, or on a relay, gets one online guess against

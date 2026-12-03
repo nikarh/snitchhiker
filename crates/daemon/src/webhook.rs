@@ -7,7 +7,7 @@ use std::sync::Mutex;
 use std::sync::mpsc::{Sender, channel};
 use std::time::Duration;
 
-use ring::hmac;
+use aws_lc_rs::hmac;
 use serde::Serialize;
 use tracing::{debug, warn};
 

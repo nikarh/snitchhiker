@@ -9,10 +9,10 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use aws_lc_rs::rand::SystemRandom;
+use aws_lc_rs::{aead, agreement, hkdf};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use ring::rand::SystemRandom;
-use ring::{aead, agreement, hkdf};
 use snitchhiker_client::remote::{connect, pair};
 use snitchhiker_proto::prost::Message as _;
 use snitchhiker_proto::v1;
@@ -150,7 +150,7 @@ impl Drop for Relay {
     }
 }
 
-/// A device's Web Push keys: the private key (single use, as ring has it), the public key, the auth secret.
+/// A device's Web Push keys: the private key (single use, as aws-lc-rs has it), the public key, the auth secret.
 fn web_push_keys() -> (agreement::EphemeralPrivateKey, Vec<u8>, [u8; 16]) {
     let random = SystemRandom::new();
     let private = agreement::EphemeralPrivateKey::generate(&agreement::ECDH_P256, &random)
@@ -159,7 +159,7 @@ fn web_push_keys() -> (agreement::EphemeralPrivateKey, Vec<u8>, [u8; 16]) {
         .compute_public_key()
         .map_or_else(|_| Vec::new(), |k| k.as_ref().to_vec());
     let mut auth = [0; 16];
-    let _ = ring::rand::SecureRandom::fill(&random, &mut auth);
+    let _ = aws_lc_rs::rand::SecureRandom::fill(&random, &mut auth);
     (private, public, auth)
 }
 
@@ -188,11 +188,11 @@ fn open(
     let mut record = body.get(21 + id_len..)?.to_vec();
     let peer = agreement::UnparsedPublicKey::new(&agreement::ECDH_P256, sender);
     let mut ikm = [0; 32];
-    agreement::agree_ephemeral(private, &peer, |secret| {
+    agreement::agree_ephemeral(private, peer, (), |secret| {
         let prk = hkdf::Salt::new(hkdf::HKDF_SHA256, auth).extract(secret);
-        expand(&prk, &[b"WebPush: info\0", public, sender], &mut ikm)
+        expand(&prk, &[b"WebPush: info\0", public, sender], &mut ikm).ok_or(())
     })
-    .ok()??;
+    .ok()?;
     let prk = hkdf::Salt::new(hkdf::HKDF_SHA256, salt).extract(&ikm);
     let mut cek = [0; 16];
     expand(&prk, &[b"Content-Encoding: aes128gcm\0"], &mut cek)?;

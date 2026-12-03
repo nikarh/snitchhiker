@@ -28,14 +28,14 @@ requests to it.
 - **Wake-ups** carry the node's id and nothing else: the device connects to the node and is sent what waits, each
   prompt marked to notify as it would have been had the device been connected (plan §8.5). A node with devices it can
   wake asks about connections no rule decides even with no client connected, as it would with one.
-- **UnifiedPush** pushes are encrypted to the device's Web Push keys (RFC 8291, `aes128gcm`; `ring`'s P-256, HKDF and
+- **UnifiedPush** pushes are encrypted to the device's Web Push keys (RFC 8291, `aes128gcm`; `aws-lc-rs`'s P-256, HKDF and
   AES-GCM), so the push server sees only their size. **FCM** gets the same message in a data field, unencrypted: the
   node's id, the kind of push, the node's name and the stop reason for an offline push. The gateway holds the Firebase
-  project's service account (the user's own project, plan §8.5); it signs the token request itself (RS256 with `ring`).
+  project's service account (the user's own project, plan §8.5); it signs the token request itself (RS256 with `aws-lc-rs`).
 
 ## Consequences
 
 - The relay depends on iroh (it ran only iroh's relay server before), and on an HTTP client (reqwest, rustls with
-  `ring`) for the push services.
+  `aws-lc-rs`, decision 0020) for the push services.
 - A gateway without a Firebase account skips FCM targets: the Play build is then woken only through UnifiedPush.
 - The gateway learns which devices a node has and when it needs them, never what for.

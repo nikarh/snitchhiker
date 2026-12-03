@@ -9,7 +9,7 @@ A remote device speaks the same [client protocol](/reference/protocol/) as a loc
 
 ## Transport
 
-Nodes and devices are [iroh](https://www.iroh.computer) endpoints: QUIC connections between Ed25519 keys. An endpoint's id is its public key, and TLS proves each side holds the key it claims; there are no certificates and no names.
+Nodes and devices are [iroh](https://www.iroh.computer) endpoints: QUIC connections between Ed25519 keys. An endpoint's id is its public key, and TLS proves each side holds the key it claims; there are no certificates and no names. The key exchange is X25519MLKEM768, post-quantum (ML-KEM) and X25519 together, with X25519 alone left for a peer that doesn't offer it.
 
 A connection takes the best path it finds:
 

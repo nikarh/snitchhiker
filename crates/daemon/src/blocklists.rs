@@ -294,7 +294,7 @@ impl Blocklists {
 
     /// Checks `text` and puts it in use. True when it differs from what was there.
     fn accept(&self, record: &mut Record, text: &str) -> Result<bool, String> {
-        let digest = ring::digest::digest(&ring::digest::SHA256, text.as_bytes());
+        let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, text.as_bytes());
         let sha256 = digest
             .as_ref()
             .iter()

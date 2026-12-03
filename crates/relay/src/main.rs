@@ -135,13 +135,9 @@ fn load(path: &Path) -> Result<Config, Error> {
     toml::from_str(&text).map_err(|e| Error::Config(format!("{}: {e}", path.display())))
 }
 
-/// ring, the provider iroh's TLS uses too.
-#[expect(
-    deprecated,
-    reason = "rustls deprecated ring for lacking post-quantum key exchange; iroh is built on ring as well"
-)]
+/// aws-lc-rs, the provider iroh's TLS uses too.
 fn crypto_provider() -> rustls::crypto::CryptoProvider {
-    rustls::crypto::ring::default_provider()
+    rustls::crypto::aws_lc_rs::default_provider()
 }
 
 fn tls_server_config()
