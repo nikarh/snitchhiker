@@ -3,7 +3,7 @@ ports 443 and 80, and QUIC (the server name in its Initial packets) to UDP port 
 named and no rule decides by their address. Programs that resolve over HTTPS themselves (browsers’ DNS over
 HTTPS), or with resolvers of their own, are named this way.</p>
 <ul>
-<li><strong>TCP.</strong> The SYN is let through with the connection mark [<code>AWAITING_NAME</code>]; the table queues the connection’s
+<li><strong>TCP.</strong> The SYN is let through with the connection mark <a href="../../snitchhiker_netfilter/queue/constant.AWAITING_NAME.html" title="constant snitchhiker_netfilter::queue::AWAITING_NAME"><code>AWAITING_NAME</code></a>; the table queues the connection’s
 packets while it is set. Its first data (the ClientHello or the request, perhaps in two segments) is held until
 it names the connection, which is then decided with the name, as a SYN would have been; the verdict clears the
 mark. The server sees the handshake, never data. A connection that sends nothing within <a href="constant.FIRST_DATA.html" title="constant snitchhiker_daemon::late::FIRST_DATA"><code>FIRST_DATA</code></a> is
