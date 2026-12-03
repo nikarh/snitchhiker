@@ -22,8 +22,7 @@ included.
 
 - iroh's QUIC (nodes, devices, the push gateway), the relay's HTTPS and the daemon's alert webhook negotiate
   X25519MLKEM768 with peers that offer it, and X25519 with those that don't.
-- Builds compile AWS-LC's C sources, which makes a clean build slower. The static (musl) relay's build passes the
-  kernel's headers to `musl-gcc`, which searches musl's alone.
+- Builds compile AWS-LC's C sources, which makes a clean build slower.
 - `ring` is still built into the relay: iroh's relay server (the `server` feature of `iroh-relay`) and its ACME client
   (`tokio-rustls-acme`, `rcgen`) turn on their `ring` features. The relay's HTTPS, its ACME client's connections
   included, is given the `aws-lc-rs` provider; what ACME signs (the account's requests, the challenge certificates)
