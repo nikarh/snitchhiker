@@ -114,7 +114,9 @@ run = "cargo build --locked --release"
 description = "The .deb, rpm and Arch packages of the daemon, the desktop app, remote access and the relay, into out/. A dist build (fat LTO), as releases are; SNITCHHIKER_PROFILE=release for a quicker one without LTO"
 run = """
 profile=${SNITCHHIKER_PROFILE:-dist}
-cargo build --locked --profile "$profile" -p snitchhiker-daemon -p snitchhiker-ui -p snitchhiker-bridge -p snitchhiker-relay
+cargo build --locked --profile "$profile" -p snitchhiker-daemon -p snitchhiker-ui -p snitchhiker-bridge
+# The relay on its own: iroh's relay server turns on ring features, which would reach the others in one build.
+cargo build --locked --profile "$profile" -p snitchhiker-relay
 SNITCHHIKER_RELAY="target/$profile/snitchhiker-relay" SNITCHHIKER_REMOTE="target/$profile/snitchhiker-remote" \
   scripts/package.sh x86_64 "target/$profile/snitchhikerd" out "target/$profile/snitchhiker-ui"
 """

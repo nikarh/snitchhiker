@@ -70,7 +70,9 @@ jobs:
           SNITCHHIKER_VERSION_SUFFIX: ${{ inputs.version-suffix }}
         run: |
           set -euo pipefail
-          cargo build --locked --profile dist -p snitchhiker-daemon -p snitchhiker-ui -p snitchhiker-bridge -p snitchhiker-relay
+          cargo build --locked --profile dist -p snitchhiker-daemon -p snitchhiker-ui -p snitchhiker-bridge
+          # The relay on its own: iroh's relay server turns on ring features, which would reach the others in one build.
+          cargo build --locked --profile dist -p snitchhiker-relay
           bin=target/dist/snitchhikerd
           "$bin" --version
           mkdir -p out
