@@ -133,6 +133,10 @@ fn run_daemon(mut args: pico_args::Arguments) -> Result<(), Error> {
     signals.thread_block()?;
 
     // TLS (the alert webhook) with the same provider as everything else: ring.
+    #[expect(
+        deprecated,
+        reason = "rustls deprecated ring for lacking post-quantum key exchange; iroh is built on ring as well"
+    )]
     let _ = rustls::crypto::ring::default_provider().install_default();
     info!(version = VERSION, "starting");
     let moved = config.moved();

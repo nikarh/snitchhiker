@@ -135,14 +135,23 @@ fn load(path: &Path) -> Result<Config, Error> {
     toml::from_str(&text).map_err(|e| Error::Config(format!("{}: {e}", path.display())))
 }
 
+/// ring, the provider iroh's TLS uses too.
+#[expect(
+    deprecated,
+    reason = "rustls deprecated ring for lacking post-quantum key exchange; iroh is built on ring as well"
+)]
+fn crypto_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
 fn tls_server_config()
 -> Result<rustls::ConfigBuilder<rustls::ServerConfig, rustls::server::WantsServerCert>, Error> {
-    Ok(rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .map_err(|e| Error::Config(e.to_string()))?
-    .with_no_client_auth())
+    Ok(
+        rustls::ServerConfig::builder_with_provider(Arc::new(crypto_provider()))
+            .with_safe_default_protocol_versions()
+            .map_err(|e| Error::Config(e.to_string()))?
+            .with_no_client_auth(),
+    )
 }
 
 fn cert_config(config: &Config) -> Result<Option<CertConfig>, Error> {
@@ -296,7 +305,7 @@ fn main() -> ExitCode {
         )
         .init();
     // The HTTP client of the push gateway takes the process's provider.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crypto_provider().install_default();
     let mut args = pico_args::Arguments::from_env();
     if args.contains(["-h", "--help"]) {
         let _ = std::io::Write::write_all(&mut std::io::stdout(), HELP.as_bytes());
