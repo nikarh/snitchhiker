@@ -51,12 +51,10 @@ skip-tree = [
   { crate = "gpui-pre", reason = "the desktop app's toolkit" },
   { crate = "gpui-pre-platform", reason = "the desktop app's toolkit" },
   { crate = "gpui-pre-linux", reason = "the desktop app's toolkit" },
+  { crate = "aes-gcm@0.10.3", reason = "iroh's QUIC (noq-proto) is a release behind the daemon on the RustCrypto AEADs" },
 ]
 skip = [
-  { crate = "pem@3.0.6", reason = "the relay's ACME client (tokio-rustls-acme) is a major behind rcgen on pem" },
-  { crate = "netlink-packet-core@0.8.2", reason = "iroh's netwatch is a release behind netdev on the netlink crates" },
-  { crate = "netlink-packet-route@0.31.0", reason = "iroh's netwatch is a release behind netdev on the netlink crates" },
-  { crate = "netlink-sys@0.8.8", reason = "iroh's netwatch is a release behind netdev on the netlink crates" },
+  { crate = "lru@0.18.5", reason = "iroh's DNS resolver is a major behind its relay on lru" },
 ]
 wildcards = "deny"
 highlight = "simplest-path"
