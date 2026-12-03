@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"enum":["CompileError"],"struct":["Decision","Facts","Match","RuleSet"],"type":["Lists"]};
+window.SIDEBAR_ITEMS = {"enum":["CompileError"],"struct":["Decision","Facts","Match","OwnedFacts","RuleSet"],"type":["Lists"]};

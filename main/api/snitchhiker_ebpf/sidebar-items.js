@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"enum":["Error"],"struct":["Attribution","FlowKey","FlowOwner"]};
+window.SIDEBAR_ITEMS = {"enum":["Error"],"struct":["Attribution","FlowKey","FlowOwner","Resolutions","Resolved"]};

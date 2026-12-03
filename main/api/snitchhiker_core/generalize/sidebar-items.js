@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"fn":["executable"]};
+window.SIDEBAR_ITEMS = {"fn":["executable","name"]};

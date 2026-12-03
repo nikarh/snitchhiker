@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"constant":["MAX_HELD","MAX_PROMPTS"],"enum":["Hold"],"struct":["Broker","Held","NewPrompt","Pending","PromptKey"]};
+window.SIDEBAR_ITEMS = {"constant":["MAX_EXES","MAX_HELD","MAX_PROMPTS","MAX_WAIT"],"enum":["Hold"],"struct":["Broker","Held","NewPrompt","Pending","PromptKey"]};
