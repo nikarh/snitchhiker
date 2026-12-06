@@ -1425,8 +1425,8 @@ Release bot flow exactly as portcullis/grabarr: release PR → tag → Publish.
   signed pacman repository;
 - `.deb` for Debian/Ubuntu (apt repo like portcullis); `.rpm` for Fedora and Amazon Linux;
 - `snitchhiker-<flavour>.apk` (signed with the release key in the `release` environment);
-- container image `ghcr.io/nikarh/snitchhiker-relay` (`X.Y.Z`, `X.Y`, `latest`, `main`, `sha-…`), smoke-tested
-  read-only with cap_drop ALL.
+- container image `ghcr.io/nikarh/snitchhiker-relay` (`X.Y.Z`, `X.Y`, `latest`, `main`, `sha-…`, the version of
+  main), smoke-tested read-only with cap_drop ALL.
 
 **Packaging details:**
 

@@ -25,7 +25,7 @@ It installs `/usr/bin/snitchhiker-relay`, the unit `snitchhiker-relay.service` (
 
 ### In a container
 
-The image `ghcr.io/nikarh/snitchhiker-relay` (`X.Y.Z`, `X.Y`, `latest`; `main` for builds of main) holds the static binary alone, runs as nobody, and is built for amd64 and arm64. Its configuration is the packaged one (plain HTTP on port 80): mount yours over `/etc/snitchhiker/relay.toml`, and a volume on `/var/lib/snitchhiker-relay` when it gets certificates from ACME.
+The image `ghcr.io/nikarh/snitchhiker-relay` (`X.Y.Z`, `X.Y`, `latest`; for builds of main `main`, `sha-<commit>` and their version with `-` for `+`, e.g. `0.1.1-dev.205-abc1234`) holds the static binary alone, runs as nobody, and is built for amd64 and arm64. Its configuration is the packaged one (plain HTTP on port 80): mount yours over `/etc/snitchhiker/relay.toml`, and a volume on `/var/lib/snitchhiker-relay` when it gets certificates from ACME.
 
 ```yaml
 services:

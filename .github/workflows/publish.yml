@@ -161,11 +161,19 @@ jobs:
       contents: read
       packages: write
     steps:
-      # One image for both architectures, under the release's tags (X.Y.Z, X.Y, latest), or main's (main, sha-<commit>).
+      # The version, for the tag of builds of main.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.TAG }}
+          sparse-checkout: Cargo.toml
+          sparse-checkout-cone-mode: false
+      # One image for both architectures, under the release's tags (X.Y.Z, X.Y, latest), or main's (main,
+      # sha-<commit>, and its version with - for +, which tags can't have: 0.1.1-dev.205-abc1234).
       - name: Tag
         env:
           IMAGE: ghcr.io/${{ github.repository_owner }}/snitchhiker-relay
           GH_TOKEN: ${{ github.token }}
+          VERSION_SUFFIX: ${{ inputs.version-suffix }}
         run: |
           set -euo pipefail
           docker login ghcr.io -u "${{ github.actor }}" --password-stdin <<< "$GH_TOKEN"
@@ -175,6 +183,10 @@ jobs:
           else
             base=main
             tags=(main "sha-${GITHUB_SHA::7}")
+            if [[ -n $VERSION_SUFFIX ]]; then
+              version="$(sed -n '/^\[workspace.package\]/,/^\[/s/^version *= *"\(.*\)"/\1/p' Cargo.toml)$VERSION_SUFFIX"
+              tags+=("${version//+/-}")
+            fi
           fi
           for tag in "${tags[@]}"; do
             docker buildx imagetools create --tag "$IMAGE:$tag" "$IMAGE:$base-amd64" "$IMAGE:$base-arm64"
