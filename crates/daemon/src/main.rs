@@ -15,7 +15,7 @@ use snitchhiker_daemon::runtime::Daemon;
 use snitchhiker_daemon::trust;
 use tracing::{error, info};
 
-/// The version, with the suffix of development builds (`0.1.0-dev+abc1234`).
+/// The version, with the suffix of development builds (`0.1.0-dev.205+abc1234`).
 const VERSION: &str = env!("SNITCHHIKER_VERSION");
 
 #[derive(Debug, thiserror::Error)]

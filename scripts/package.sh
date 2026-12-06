@@ -3,8 +3,8 @@
 #
 #   scripts/package.sh <x86_64|aarch64> <binary> <output dir> [<snitchhiker-ui binary>]
 #
-# The version is the binary's own (snitchhikerd --version). A build of main (0.1.0-dev+abc1234) is packaged with the
-# number of commits up to it, so each build of main is newer than the one before, and after the release of its base
+# The version is the binary's own (snitchhikerd --version). A build of main (0.1.0-dev.205+abc1234) carries the number
+# of commits up to it, so each build of main is packaged newer than the one before, and after the release of its base
 # version if that is out already (Cargo.toml keeps it until the next release PR), or before:
 #
 #              released v0.1.0          no v0.1.0 yet
@@ -12,7 +12,7 @@
 #   rpm    0.1.0^dev205.abc1234     0.1.0~dev205.abc1234
 #   Arch   0.1.0.dev205.abc1234     0.1.0dev205.abc1234
 #
-# (Arch versions can't have + or -.) Counting the commits needs the whole history, not a shallow clone.
+# (Arch versions can't have + or -.)
 # Outputs snitchhiker_<amd64|arm64>.deb, snitchhiker-<arch>.rpm and snitchhiker-<arch>.pkg.tar.zst (and with the
 # app's binary, snitchhiker-ui's likewise; with SNITCHHIKER_RELAY=<relay binary>, the relay's likewise; with
 # SNITCHHIKER_REMOTE=<snitchhiker-remote binary>, remote access's likewise), names that
@@ -43,13 +43,8 @@ mkdir -p "${stage}"
 install -m 0755 "${binary}" "${stage}/snitchhikerd"
 
 version=$("${stage}/snitchhikerd" --version | awk '{print $2}')
-if [[ "${version}" =~ ^([0-9]+\.[0-9]+\.[0-9]+)-dev\+([0-9a-f]+)$ ]]; then
-  base=${BASH_REMATCH[1]} commit=${BASH_REMATCH[2]}
-  if [[ "$(git rev-parse --is-shallow-repository)" == true ]]; then
-    echo "can't count the commits of ${commit} in a shallow clone (fetch-depth: 0)" >&2
-    exit 1
-  fi
-  build="dev$(git rev-list --count "${commit}").${commit}"
+if [[ "${version}" =~ ^([0-9]+\.[0-9]+\.[0-9]+)-dev\.([0-9]+)\+([0-9a-f]+)$ ]]; then
+  base=${BASH_REMATCH[1]} build="dev${BASH_REMATCH[2]}.${BASH_REMATCH[3]}"
   if git ls-remote --exit-code --tags origin "refs/tags/v${base}" >/dev/null 2>&1; then
     deb_version="${base}+${build}" rpm_version="${base}^${build}" arch_version="${base}.${build}"
   else

@@ -12,7 +12,7 @@ on:
         type: string
         required: true
       version-suffix:
-        description: Appended to the version from Cargo.toml, e.g. -dev+abc1234
+        description: Appended to the version from Cargo.toml, e.g. -dev.205+abc1234
         type: string
         default: ""
   workflow_dispatch:
@@ -51,8 +51,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ env.TAG }}
-          # scripts/package.sh counts the commits of builds of main.
-          fetch-depth: 0
       - name: Check the tag matches the version
         if: startsWith(env.TAG, 'v')
         run: test "$TAG" = "v$(sed -n '/^\[workspace.package\]/,/^\[/s/^version *= *"\(.*\)"/\1/p' Cargo.toml)"

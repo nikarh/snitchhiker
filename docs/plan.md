@@ -1433,7 +1433,7 @@ Release bot flow exactly as portcullis/grabarr: release PR → tag → Publish.
 - Packages install systemd units, `sysusers.d` (group `snitchhiker-ui`), `tmpfiles.d`, the polkit action
   `org.snitchhiker.manage`, and the setgid bit on `snitchhiker-ui`.
 - A post-install hook pins the UI binary digest (`snitchhikerd trust-client`).
-- **Rolling `latest` pre-release** from main, with the `-dev+<sha>` version suffix.
+- **Rolling `latest` pre-release** from main, with the `-dev.<commit count>+<sha>` version suffix.
 - **Android distribution:**
   - GitHub releases first;
   - F-Droid (`foss` flavour; needs reproducible builds and no proprietary dependencies);
