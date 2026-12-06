@@ -34,4 +34,4 @@ Asset names never change, so `https://github.com/nikarh/snitchhiker/releases/lat
 | `snitchhiker-android-foss.apk`, `snitchhiker-android-play.apk` | [The Android app](/install/android/) |
 | `SHA256SUMS`, `SHA256SUMS.asc` | Checksums of all of the above and their detached GPG signature |
 
-Builds of `main` are published as the `latest` pre-release, with the same files. Their version ends in `-dev+<commit>`.
+Builds of `main` are published as the `latest` pre-release, with the same files. Their version ends in `-dev.<number of commits>+<commit>`, so a later build has a higher number.

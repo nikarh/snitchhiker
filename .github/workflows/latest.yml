@@ -37,7 +37,8 @@ jobs:
           install_args: git-cliff
       - name: Version suffix
         id: version
-        run: echo "suffix=-dev+${GITHUB_SHA:0:7}" >> "$GITHUB_OUTPUT"
+        # The number of commits on main counts up, so builds of main sort in order.
+        run: echo "suffix=-dev.$(git rev-list --count HEAD)+${GITHUB_SHA:0:7}" >> "$GITHUB_OUTPUT"
       - name: Release notes
         env:
           # git-cliff looks up the pull requests and authors of the commits.
@@ -89,6 +90,6 @@ jobs:
     uses: ./.github/workflows/publish.yml
     with:
       tag: latest
-      # snitchhikerd --version says e.g. 0.1.1-dev+abc1234, so a bug report tells the build.
+      # snitchhikerd --version says e.g. 0.1.1-dev.205+abc1234, so a bug report tells the build.
       version-suffix: ${{ needs.tag.outputs.version-suffix }}
     secrets: inherit
