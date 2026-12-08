@@ -342,8 +342,9 @@ Even a genuine UI session should not be enough for actions that disable protecti
 ### 4.6 Hardening of the daemon itself
 
 - The systemd unit runs as root with a minimal `CapabilityBoundingSet`: `CAP_NET_ADMIN`, `CAP_BPF`, `CAP_PERFMON`,
-  `CAP_SYS_PTRACE` (to read other users' `/proc/<pid>/exe`), `CAP_DAC_READ_SEARCH`, `CAP_SYS_RESOURCE`, plus
-  whatever the spike finds is needed. It also sets:
+  `CAP_SYS_PTRACE` (to read other users' `/proc/<pid>/exe`), `CAP_DAC_READ_SEARCH`, `CAP_SYS_RESOURCE`, `CAP_CHOWN`
+  (the client socket's group) and `CAP_SYS_ADMIN` (`setns()` into containers' network namespaces, to decide there).
+  The end-to-end scenarios run their daemons with the installed unit's bounding set. It also sets:
   - `ProtectSystem=strict`, `ProtectHome=read-only`, `PrivateTmp`, `ReadWritePaths=/var/lib/snitchhiker`;
   - `NoNewPrivileges`, `RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6`, `SystemCallFilter=@system-service @namespaces bpf perf_event_open` with `SystemCallErrorNumber=EPERM`;
   - `MemoryDenyWriteExecute`, `LockPersonality`.
