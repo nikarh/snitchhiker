@@ -52,13 +52,21 @@ pub(crate) fn listening() -> Result<Client, String> {
     Ok(client)
 }
 
-/// The next prompt notice (resolutions of other prompts are skipped).
+/// The next prompt notice about mallory's connections (resolutions, and prompts about the system's own traffic, such
+/// as its time daemon's, are skipped).
 pub(crate) fn next_prompt(client: &mut Client) -> Result<v1::Prompt, String> {
+    let mallory = nix::unistd::User::from_name("mallory")
+        .map_err(|e| e.to_string())?
+        .ok_or("no mallory user")?
+        .uid
+        .as_raw();
     loop {
         let notice = client
             .notice()
             .map_err(|e| format!("waiting for a prompt: {e}"))?;
-        if let Some(v1::notice::Body::Prompt(prompt)) = notice.body {
+        if let Some(v1::notice::Body::Prompt(prompt)) = notice.body
+            && prompt.uid == mallory
+        {
             return Ok(prompt);
         }
     }
@@ -325,7 +333,18 @@ pub fn a_rule_settles_the_prompts_it_decides() -> Result<(), String> {
             folder: None,
         }))
         .map_err(|e| format!("answering: {e}"))?;
-    let resolutions = [next_resolution(&mut client)?, next_resolution(&mut client)?];
+    // Prompts about the system's own traffic may be resolved meanwhile: the ones looked at are these two.
+    let mut resolutions = Vec::new();
+    while !resolutions
+        .iter()
+        .any(|r: &v1::PromptResolved| r.id == other.id)
+        || !resolutions.iter().any(|r| r.id == prompt.id)
+    {
+        let resolved = next_resolution(&mut client)?;
+        if resolved.id == prompt.id || resolved.id == other.id {
+            resolutions.push(resolved);
+        }
+    }
     let (first, second) = (output(first)?, output(second)?);
     daemon.stop()?;
     let found = format!("{prompt:?}\n{other:?}\n{resolutions:?}\n{first}{second}");
