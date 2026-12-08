@@ -1474,6 +1474,103 @@ fn busy_history(dir: &str) -> Result<(), String> {
     store.record(&batch, &mut recorded).map_err(error)
 }
 
+/// A burst of connections faster than the history can write is all in its counts: what its writer's queue has no
+/// room for is counted by kind, not lost. The database's write lock, held from outside for a while, makes any
+/// burst faster than the writer.
+pub fn a_burst_of_connections_is_counted() -> Result<(), String> {
+    use snitchhiker_daemon::store::{Dimension, HOUR_MS, Store};
+    const THREADS: u32 = 8;
+    const EACH: u32 = 10_000;
+    // To four loopback addresses: one would run out of ports for the connections that wait out TIME_WAIT.
+    let listener = TcpListener::bind("0.0.0.0:0").map_err(|e| e.to_string())?;
+    let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            drop(stream);
+        }
+    });
+    let mut daemon = Running::start("burst", "mode = \"enforce\"\nno_match = \"allow\"\n")?;
+    let dir = format!("{DIR}/burst");
+    let mut holder = Command::new("python3")
+        .args([
+            "-c",
+            "import sqlite3, sys, time\nc = sqlite3.connect(sys.argv[1], isolation_level=None)\nc.execute('BEGIN IMMEDIATE')\nprint('held', flush=True)\ntime.sleep(3)\nc.execute('ROLLBACK')",
+            &format!("{dir}/state.db"),
+        ])
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    let mut held = String::new();
+    if let Some(stdout) = holder.stdout.take() {
+        use std::io::BufRead as _;
+        let _ = std::io::BufReader::new(stdout).read_line(&mut held);
+    }
+    check(held.contains("held"), "the write lock wasn't taken", &held)?;
+    let started = Instant::now();
+    let clients: Vec<_> = (0..THREADS)
+        .map(|thread| {
+            thread::spawn(move || {
+                let address = format!("127.0.0.{}:{port}", 1 + thread % 4);
+                (0..EACH)
+                    .filter(|_| std::net::TcpStream::connect(&address).is_ok())
+                    .count()
+            })
+        })
+        .collect();
+    let connected: usize = clients.into_iter().map(|c| c.join().unwrap_or(0)).sum();
+    let took = started.elapsed();
+    let _ = holder.wait();
+    // The writer's last turns.
+    thread::sleep(Duration::from_secs(3));
+    let status = daemon.status_lines()?;
+    daemon.stop()?;
+    let log = std::fs::read_to_string(format!("{dir}/daemon.log")).unwrap_or_default();
+    let store = Store::open(Path::new(&format!("{dir}/state.db"))).map_err(|e| e.to_string())?;
+    let counted = store
+        .explore(0, u64::MAX / HOUR_MS, Dimension::Port, None, (10, false))
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .find(|row| row.key == i64::from(port))
+        .map_or(0, |row| row.allowed);
+    let rows = store
+        .events(i64::MAX, 100_000)
+        .map_err(|e| e.to_string())?
+        .len();
+    let alerts = store
+        .alerts(u64::MAX, 100, false)
+        .map_err(|e| e.to_string())?;
+    let spilled: Vec<&str> = log
+        .lines()
+        .filter(|l| l.contains("recorded as counts"))
+        .collect();
+    let found = format!(
+        "{connected} connections in {took:?}, {counted} counted, {rows} rows in the history\n{}\nalerts: {alerts:?}\n{status}",
+        spilled.join("\n")
+    );
+    std::fs::write(format!("{DIR}/burst.txt"), &found).map_err(|e| e.to_string())?;
+    check(
+        connected == usize::try_from(THREADS * EACH).unwrap_or(0),
+        "not all connections were made",
+        &found,
+    )?;
+    // A SYN the full listener dropped and the client sent again is decided again.
+    check(
+        counted >= u64::from(THREADS * EACH),
+        "the counts miss connections",
+        &found,
+    )?;
+    check(
+        u64::try_from(rows).unwrap_or(u64::MAX) < counted,
+        "the writer kept up: nothing was counted by kind",
+        &found,
+    )?;
+    check(
+        !alerts.iter().any(|a| a.kind == "dropped_events"),
+        "connections were lost",
+        &found,
+    )
+}
+
 /// A rule on a program's package (`pkg:`) holds for the program the package installed, and for no other.
 pub fn rules_on_packages() -> Result<(), String> {
     let (_target, port) = listener()?;

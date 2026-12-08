@@ -109,6 +109,11 @@ pub struct Shared {
     pub(crate) netns: u32,
     pub(crate) host: HostNamespaces,
     events: SyncSender<Event>,
+    /// Connections the history's queue had no room for, counted until the writer takes them.
+    spill: crate::spill::Spill,
+    /// Connections recorded only in the counts: the queue had no room for them.
+    pub spilled_events: AtomicU64,
+    /// Connections not recorded at all: the queue had no room for them, nor the spill.
     pub dropped_events: AtomicU64,
     /// The executable recorded for connections whose process isn't known.
     unknown: Arc<str>,
@@ -202,6 +207,8 @@ impl Daemon {
             netns: u32::try_from(std::fs::metadata("/proc/self/ns/net")?.ino()).unwrap_or(0),
             host: HostNamespaces::read()?,
             events: sender,
+            spill: crate::spill::Spill::default(),
+            spilled_events: AtomicU64::new(0),
             dropped_events: AtomicU64::new(0),
             unknown: Arc::from(""),
             decided: AtomicU64::new(0),
@@ -878,9 +885,7 @@ impl Daemon {
         event.action = action;
         event.source = source;
         event.rule = rule;
-        if self.shared.events.try_send(event).is_err() {
-            self.shared.dropped_events.fetch_add(1, Ordering::Relaxed);
-        }
+        queue_event(&self.shared, event);
         self.shared.router.closed(pending.prompt.id);
         self.shared.hub.publish(
             v1::Topic::Prompts,
@@ -1989,11 +1994,7 @@ fn conclude(
     if let Some(rule) = rule {
         shared.blocklists.decided(rule);
     }
-    if let Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) =
-        shared.events.try_send(event)
-    {
-        shared.dropped_events.fetch_add(1, Ordering::Relaxed);
-    }
+    queue_event(shared, event);
     let reject = (verdict == Verdict::Drop && action == Action::Reject).then_some(socket);
     (Some(verdict), reject)
 }
@@ -2275,9 +2276,32 @@ fn queue_drops(first: u16, count: u16) -> u64 {
     })
 }
 
+/// Hands a decided connection to the history's writer; when its queue is full, to the spill, which counts it.
+fn queue_event(shared: &Shared, event: Event) {
+    match shared.events.try_send(event) {
+        Ok(()) | Err(TrySendError::Disconnected(_)) => {}
+        Err(TrySendError::Full(event)) => {
+            let counter = if shared.spill.add(event) {
+                &shared.spilled_events
+            } else {
+                &shared.dropped_events
+            };
+            counter.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
 /// Alerts about what the node lost since the last check: events the history couldn't keep, packets the kernel
 /// dropped.
-fn check_losses(shared: &Shared, store: &Store, seen: &mut (u64, u64)) {
+fn check_losses(shared: &Shared, store: &Store, seen: &mut (u64, u64, u64)) {
+    let spilled = shared.spilled_events.load(Ordering::Relaxed);
+    if spilled > seen.2 {
+        // Not news: they are in the counts, as one connection of each kind in the history.
+        info!(
+            connections = spilled - seen.2,
+            "a burst of connections was faster than the history: recorded as counts"
+        );
+    }
     let dropped = shared.dropped_events.load(Ordering::Relaxed);
     if dropped > seen.0 {
         crate::alerts::raise(
@@ -2287,7 +2311,9 @@ fn check_losses(shared: &Shared, store: &Store, seen: &mut (u64, u64)) {
                 kind: "dropped_events",
                 title: "Connections weren't recorded".to_owned(),
                 body: format!(
-                    "{} connections were decided but not kept in the history: the database couldn't keep up.",
+                    "{} connections were decided but not kept in the history, not even in its counts: they came \
+                     faster than the database could write them and were too varied to count, or the database \
+                     failed to write them (the daemon's log says why).",
                     dropped - seen.0
                 ),
                 rule: None,
@@ -2311,7 +2337,7 @@ fn check_losses(shared: &Shared, store: &Store, seen: &mut (u64, u64)) {
             },
         );
     }
-    *seen = (dropped, queued.max(seen.1));
+    *seen = (dropped, queued.max(seen.1), spilled);
 }
 
 /// Names the events decided without one, when a name for their address has come since; those still without one and
@@ -2342,12 +2368,62 @@ fn late_wait(late: &[Event]) -> Duration {
         })
 }
 
+/// Records `events` (each standing for `1 + repeats[i]` connections), publishes them and raises their alerts; false
+/// if they couldn't be recorded, and are counted as lost.
+fn record(
+    shared: &Shared,
+    store: &mut Store,
+    engine: &mut crate::alerts::Engine,
+    (events, repeats): (&[Event], &[u64]),
+    recorded: &mut Vec<crate::store::Recorded>,
+) -> bool {
+    match store.record_repeated(events, repeats, recorded) {
+        Ok(()) => {
+            publish_events(shared, events, recorded);
+            for alert in engine.check(events, recorded) {
+                crate::alerts::raise(shared, store, &alert);
+            }
+            true
+        }
+        Err(error) => {
+            error!(%error, events = events.len(), "recording events");
+            // Lost: the alert on lost connections tells.
+            let lost = events.len() as u64 + repeats.iter().sum::<u64>();
+            shared.dropped_events.fetch_add(lost, Ordering::Relaxed);
+            false
+        }
+    }
+}
+
+/// Takes what is older than the retention out of the history.
+fn prune(shared: &Shared, store: &mut Store) {
+    let retention_ms = u64::from(shared.policy.load().retention_days) * 86_400_000;
+    let cutoff = now_ms().saturating_sub(retention_ms);
+    while let Ok(pruned) = store.prune(cutoff, PRUNE_CHUNK) {
+        if pruned < PRUNE_CHUNK as usize {
+            break;
+        }
+    }
+    if let Err(error) = store.prune_alerts(cutoff) {
+        error!(%error, "pruning alerts");
+    }
+    if let Err(error) = store.prune_proposals(cutoff) {
+        error!(%error, "pruning proposals");
+    }
+    if let Err(error) = store.prune_rollups(cutoff) {
+        error!(%error, "pruning rollups");
+    }
+}
+
 fn write_loop(shared: &Shared, store: &crate::locked::Locked, events: &Receiver<Event>) {
     let mut batch = Vec::with_capacity(BATCH);
     let mut engine = crate::alerts::Engine::default();
     let mut rules_seen = u64::MAX;
     let mut last_loss_check = Instant::now();
-    let mut losses = (0, queue_drops(shared.config.queue, shared.config.queues));
+    let mut losses = (0, queue_drops(shared.config.queue, shared.config.queues), 0);
+    // What the spill counted, taken each turn; its capacity goes back to the spill.
+    let mut spilled: Vec<(Event, u64)> = Vec::with_capacity(crate::spill::KINDS);
+    let mut repeats: Vec<u64> = Vec::with_capacity(crate::spill::KINDS);
     let mut recorded = Vec::with_capacity(BATCH);
     let mut last_prune = Instant::now();
     let mut last_bytes = Instant::now();
@@ -2386,17 +2462,33 @@ fn write_loop(shared: &Shared, store: &crate::locked::Locked, events: &Receiver<
                 Err(error) => error!(%error, "loading the alert rules"),
             }
         }
-        if !batch.is_empty() {
-            match store.record(&batch, &mut recorded) {
-                Ok(()) => {
-                    publish_events(shared, &batch, &recorded);
-                    for alert in engine.check(&batch, &recorded) {
-                        crate::alerts::raise(shared, &store, &alert);
-                    }
-                    alert_net_admin(shared, &store);
-                }
-                Err(error) => error!(%error, events = batch.len(), "recording events"),
+        if !batch.is_empty()
+            && record(
+                shared,
+                &mut store,
+                &mut engine,
+                (&batch, &[]),
+                &mut recorded,
+            )
+        {
+            alert_net_admin(shared, &store);
+        }
+        // After the queue's: the spill's are newer than those that fit.
+        shared.spill.take(&mut spilled);
+        if !spilled.is_empty() {
+            batch.clear();
+            repeats.clear();
+            for (event, more) in spilled.drain(..) {
+                batch.push(event);
+                repeats.push(more);
             }
+            record(
+                shared,
+                &mut store,
+                &mut engine,
+                (&batch, &repeats),
+                &mut recorded,
+            );
         }
         if last_loss_check.elapsed() >= LOSS_CHECK_EVERY {
             last_loss_check = Instant::now();
@@ -2421,22 +2513,7 @@ fn write_loop(shared: &Shared, store: &crate::locked::Locked, events: &Receiver<
         }
         if last_prune.elapsed() >= PRUNE_EVERY {
             last_prune = Instant::now();
-            let retention_ms = u64::from(shared.policy.load().retention_days) * 86_400_000;
-            let cutoff = now_ms().saturating_sub(retention_ms);
-            while let Ok(pruned) = store.prune(cutoff, PRUNE_CHUNK) {
-                if pruned < PRUNE_CHUNK as usize {
-                    break;
-                }
-            }
-            if let Err(error) = store.prune_alerts(cutoff) {
-                error!(%error, "pruning alerts");
-            }
-            if let Err(error) = store.prune_proposals(cutoff) {
-                error!(%error, "pruning proposals");
-            }
-            if let Err(error) = store.prune_rollups(cutoff) {
-                error!(%error, "pruning rollups");
-            }
+            prune(shared, &mut store);
         }
     }
 }

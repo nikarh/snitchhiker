@@ -1792,13 +1792,28 @@ impl Store {
     /// Records events in one transaction.
     /// Records `events`; what `recorded` held is replaced by each one's seq and string ids, in the same order.
     pub fn record(&mut self, events: &[Event], recorded: &mut Vec<Recorded>) -> Result<(), Error> {
+        self.record_repeated(events, &[], recorded)
+    }
+
+    /// [`Store::record`], with each event standing for `1 + repeats[i]` connections in the counts (the rollups and
+    /// totals): those the history's queue had no room for, alike in all the rollups keep. `repeats` is empty or as
+    /// long as `events`.
+    pub fn record_repeated(
+        &mut self,
+        events: &[Event],
+        repeats: &[u64],
+        recorded: &mut Vec<Recorded>,
+    ) -> Result<(), Error> {
         recorded.clear();
         let mut hits: HashMap<RuleId, u64> = HashMap::new();
         // The batch's rollups, summed before they are written: a burst of the same connection is one row.
         let mut rollups: HashMap<RollupKey, i64> = HashMap::new();
         let mut by: HashMap<(i64, u64, i64, u8), i64> = HashMap::new();
         let transaction = write_transaction(&self.connection)?;
-        for event in events {
+        for (index, event) in events.iter().enumerate() {
+            let weight = 1 + repeats
+                .get(index)
+                .map_or(0, |r| i64::try_from(*r).unwrap_or(i64::MAX - 1));
             let (exe, new_exe) = intern(
                 &self.connection,
                 &mut self.strings,
@@ -1851,7 +1866,7 @@ impl Store {
                     action,
                     container.unwrap_or(0),
                 ))
-                .or_insert(0) += 1;
+                .or_insert(0) += weight;
             let keys = [
                 exe,
                 host.unwrap_or(0),
@@ -1860,7 +1875,7 @@ impl Store {
                 container.unwrap_or(0),
             ];
             for (dimension, start, key) in by_rows(hour, keys) {
-                *by.entry((dimension, start, key, action)).or_insert(0) += 1;
+                *by.entry((dimension, start, key, action)).or_insert(0) += weight;
             }
             recorded.push(Recorded {
                 seq,
@@ -3377,6 +3392,34 @@ mod tests {
         assert_eq!(hosts.len(), 1);
         assert_eq!((hosts[0].allowed, hosts[0].blocked), (0, 1));
         assert_eq!(store.prune_rollups(u64::MAX / 2).unwrap(), 3);
+    }
+
+    #[test]
+    fn repeated_events_are_one_row_and_all_of_them_in_the_counts() {
+        let mut store = Store::in_memory().unwrap();
+        let mut wget = event(2, "/usr/bin/wget", Some("example.com"));
+        wget.action = Action::Deny;
+        let mut recorded = Vec::new();
+        store
+            .record_repeated(
+                &[event(1, "/usr/bin/curl", Some("example.com")), wget],
+                &[9_999, 0],
+                &mut recorded,
+            )
+            .unwrap();
+        assert_eq!(store.events(i64::MAX, 10).unwrap().len(), 2);
+        let by_exe = store
+            .explore(0, u64::MAX / HOUR_MS, Dimension::Exe, None, (10, false))
+            .unwrap();
+        let counts = |index: usize| {
+            let row = by_exe
+                .iter()
+                .find(|r| r.key == i64::from(recorded[index].exe))
+                .unwrap();
+            (row.allowed, row.blocked)
+        };
+        assert_eq!(counts(0), (10_000, 0));
+        assert_eq!(counts(1), (0, 1));
     }
 
     /// The Explorer over a month of a million connections: `mise run perf` (release, `--ignored`).

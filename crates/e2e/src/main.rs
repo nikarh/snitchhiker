@@ -171,6 +171,10 @@ const SCENARIOS: &[Scenario] = &[
         daemon::memory_stays_within_budget,
     ),
     (
+        "daemon/a-burst-of-connections-is-counted",
+        daemon::a_burst_of_connections_is_counted,
+    ),
+    (
         "daemon/events-follow-and-stats",
         daemon::events_follow_and_stats,
     ),
