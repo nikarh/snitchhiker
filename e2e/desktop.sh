@@ -13,7 +13,7 @@ no_match = "ask"
 no_client = "deny"
 prompt_timeout_secs = 60'
 
-result() { e2e/vm.sh node ssh "cat /tmp/desktop-result.txt" 2>/dev/null; }
+result() { e2e/vm.sh node ssh "cat /tmp/desktop-result.txt" 2>/dev/null || true; }
 # A scenario that couldn't run fails on its result, which is cleared first, rather than ending the run.
 ui() {
   e2e/vm.sh node ssh "sudo rm -f /tmp/desktop-result.txt" >/dev/null 2>&1 || true
@@ -24,6 +24,9 @@ fail() { echo "FAIL  desktop/$1: $2"; echo "$3" | sed 's/^/      /'; failed=1; }
 
 # 1. The prompt window, closed with Later, opens again from Prompts in the rail; Allow once there decides the
 # connection and leaves no rule.
+#
+# The address prompted for doesn't answer, and connections to ports 80 and 443 wait for their first data to name them
+# before they are decided (late names): the prompts here are for another port.
 SNITCHHIKER_UI_PROMPTS=1 ui "${shots}/prompt" '
 pkill -x curl || true
 for id in $(snitchhiker rules | awk "\$1 ~ /^[0-9]+\$/ {print \$1}"); do snitchhiker rules rm "$id" >/dev/null; done
@@ -35,7 +38,7 @@ pkill -x curl || true
 pkill -f /opt/tool/versions || true
 sleep 1
 for id in $(snitchhiker prompts | awk "/^prompt [0-9]+:/ {sub(\":\", \"\", \$2); print \$2}"); do snitchhiker prompts answer "$id" deny --duration once >/dev/null 2>&1 || true; done
-runuser -u mallory -- curl -s -m 20 http://198.51.100.7:443 >/dev/null 2>&1 &
+runuser -u mallory -- curl -s -m 20 http://198.51.100.7:8443 >/dev/null 2>&1 &
 sleep 2
 shot asked
 # The buttons arm only once the window has been active (has the keyboard) a moment. This headless session has no
@@ -55,7 +58,7 @@ click 1113 588
 sleep 2
 { snitchhiker rules; snitchhiker events --limit 5; } > /tmp/desktop-result.txt' "${ask}" >/dev/null 2>&1
 out=$(result)
-if grep -q "allow  uid 1001   /usr/bin/curl -> 198.51.100.7:443" <<<"${out}" && ! grep -q "Apps/curl" <<<"${out}"; then
+if grep -q "allow  uid 1001   /usr/bin/curl -> 198.51.100.7:8443" <<<"${out}" && ! grep -q "Apps/curl" <<<"${out}"; then
   pass prompt-window-reopened-from-the-rail
 else
   fail prompt-window-reopened-from-the-rail "the window didn't open again, or Allow once didn't decide (or left a rule)" "${out}"
@@ -79,9 +82,9 @@ install -d /opt/tool/versions
 rm -f /opt/tool/versions/1.0.0 /opt/tool/versions/1.0.1
 cp /usr/bin/curl /opt/tool/versions/1.0.0
 cp /usr/bin/curl /opt/tool/versions/1.0.1
-runuser -u mallory -- /opt/tool/versions/1.0.0 -s -m 20 http://198.51.100.7:443 >/dev/null 2>&1 &
+runuser -u mallory -- /opt/tool/versions/1.0.0 -s -m 20 http://198.51.100.7:8443 >/dev/null 2>&1 &
 sleep 1
-runuser -u mallory -- /opt/tool/versions/1.0.1 -s -m 20 http://198.51.100.7:443 >/dev/null 2>&1 &
+runuser -u mallory -- /opt/tool/versions/1.0.1 -s -m 20 http://198.51.100.7:8443 >/dev/null 2>&1 &
 sleep 2
 shot window
 session wtype -k Shift_L -s 6000 -k Shift_L &
@@ -94,7 +97,7 @@ shot answered
 { snitchhiker prompts; snitchhiker rules; snitchhiker events --limit 8; } > /tmp/desktop-result.txt' "${ask}" >/dev/null 2>&1
 out=$(result)
 if grep -q "Apps/tool/tool → 198.51.100.7, any port as mallory" <<<"${out}" \
-  && [ "$(grep -c "allow  uid 1001   /opt/tool/versions/1.0.[01] -> 198.51.100.7:443" <<<"${out}")" -ge 2 ]; then
+  && [ "$(grep -c "allow  uid 1001   /opt/tool/versions/1.0.[01] -> 198.51.100.7:8443" <<<"${out}")" -ge 2 ]; then
   pass prompt-window-widens-and-answers
 else
   fail prompt-window-widens-and-answers "the window's answer didn't leave the widened rule for both versions" "${out}"
@@ -131,7 +134,7 @@ fi
 ui "${shots}/notification" '
 pkill -x curl || true
 for id in $(snitchhiker rules | awk "\$1 ~ /^[0-9]+\$/ {print \$1}"); do snitchhiker rules rm "$id" >/dev/null; done
-runuser -u mallory -- curl -s -m 20 http://198.51.100.9:443 >/dev/null 2>&1 &
+runuser -u mallory -- curl -s -m 20 http://198.51.100.9:8443 >/dev/null 2>&1 &
 sleep 2
 bus=$(cat /run/user/$uid/bus-address)
 id=$(runuser -u mallory -- env DBUS_SESSION_BUS_ADDRESS=$bus makoctl list | grep -o "^Notification [0-9]*" | head -1 | grep -o "[0-9]*$")
@@ -139,7 +142,7 @@ runuser -u mallory -- env DBUS_SESSION_BUS_ADDRESS=$bus makoctl invoke -n "$id" 
 sleep 2
 { snitchhiker rules; snitchhiker events --limit 3; } > /tmp/desktop-result.txt' "${ask}" >/dev/null 2>&1
 out=$(result)
-if grep -q "allow  uid 1001   /usr/bin/curl -> 198.51.100.9:443" <<<"${out}" && ! grep -q "198.51.100.9" <<<"$(grep -v ' -> ' <<<"${out}")"; then
+if grep -q "allow  uid 1001   /usr/bin/curl -> 198.51.100.9:8443" <<<"${out}" && ! grep -q "198.51.100.9" <<<"$(grep -v ' -> ' <<<"${out}")"; then
   pass notification-allows-once
 else
   fail notification-allows-once "the connection wasn't allowed, or a rule was left" "${out}"
@@ -168,7 +171,7 @@ for _ in 1 2 3 4 5; do
   before=$(property Status)
   case "$before" in *Active*) break ;; esac
 done
-runuser -u mallory -- curl -s -m 20 http://198.51.100.10:443 >/dev/null 2>&1 &
+runuser -u mallory -- curl -s -m 20 http://198.51.100.10:8443 >/dev/null 2>&1 &
 sleep 2
 echo "item $item before $(echo $before) during $(property Status) title $(property Title)" > /tmp/desktop-result.txt
 pkill -f "snitchhiker-e2e-ui --tray" || true' "${ask}" >/dev/null 2>&1

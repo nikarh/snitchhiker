@@ -112,13 +112,14 @@ done
 sleep 7
 # Two versions of a program, an old session still on the one before: one prompt, in the prompt window (floating in
 # the bottom right corner, as the sway rule of scripts/ui-vm.sh says), its Program menu open.
+# The address doesn't answer: a port other than 80 and 443, which wait for their first data to name them.
 bus=$(cat /run/user/$uid/bus-address)
 claude=/home/mallory/.local/share/claude/versions
 install -d -o mallory "$claude"
 for version in 2.1.330 2.1.332; do install -o mallory -m 755 /usr/bin/curl "$claude/$version"; done
-runuser -u mallory -- "$claude/2.1.330" -s -m 60 http://203.0.113.50:443 >/dev/null 2>&1 &
+runuser -u mallory -- "$claude/2.1.330" -s -m 60 http://203.0.113.50:8443 >/dev/null 2>&1 &
 sleep 1
-runuser -u mallory -- "$claude/2.1.332" -s -m 60 http://203.0.113.50:443 >/dev/null 2>&1 &
+runuser -u mallory -- "$claude/2.1.332" -s -m 60 http://203.0.113.50:8443 >/dev/null 2>&1 &
 sleep 2
 runuser -u mallory -- env DBUS_SESSION_BUS_ADDRESS=$bus makoctl dismiss -a || true
 page events

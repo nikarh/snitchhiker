@@ -36,9 +36,10 @@ StateDirectoryMode=0700
 
 # Snitchhiker runs as root with only the capabilities it needs: managing the firewall (NET_ADMIN), loading and
 # attaching its eBPF programs (BPF, PERFMON, SYS_RESOURCE for locked memory on older kernels), reading every
-# process's /proc entries (SYS_PTRACE, DAC_READ_SEARCH), and giving the client socket to the client group (CHOWN).
-# It writes only its state and runtime directories.
-CapabilityBoundingSet=CAP_NET_ADMIN CAP_BPF CAP_PERFMON CAP_SYS_RESOURCE CAP_SYS_PTRACE CAP_DAC_READ_SEARCH CAP_CHOWN
+# process's /proc entries (SYS_PTRACE, DAC_READ_SEARCH), giving the client socket to the client group (CHOWN), and
+# entering containers' network namespaces to decide there (SYS_ADMIN: setns() into a network namespace needs it, and
+# nothing less does). It writes only its state and runtime directories.
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_BPF CAP_PERFMON CAP_SYS_RESOURCE CAP_SYS_PTRACE CAP_DAC_READ_SEARCH CAP_CHOWN CAP_SYS_ADMIN
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=read-only

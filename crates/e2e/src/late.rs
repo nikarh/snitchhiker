@@ -350,7 +350,7 @@ pub fn tls_connections_are_asked_about_by_their_server_name() -> Result<(), Stri
         .stdout(std::process::Stdio::piped())
         .spawn()
         .map_err(|e| e.to_string())?;
-    let prompt = crate::prompts::next_prompt(&mut client)?;
+    let prompt = crate::prompts::next_prompt(&mut client, 443)?;
     client
         .call(v1::request::Method::AnswerPrompt(v1::AnswerPrompt {
             id: prompt.id,

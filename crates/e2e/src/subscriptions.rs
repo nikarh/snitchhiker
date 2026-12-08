@@ -3,7 +3,7 @@
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use snitchhiker_client::{ADMIN_SOCKET, Client};
 use snitchhiker_proto::v1;
@@ -183,16 +183,21 @@ pub fn events_come_as_columnar_blocks() -> Result<(), String> {
         .subscribe_with(v1::Topic::Events, None, true)
         .map_err(|e| e.to_string())?;
     connect(port);
-    let live = loop {
+    // The system's own traffic (a time daemon's, say) can come in a batch of its own first: the batch looked at is the
+    // one with this connection.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let (live, live_rows) = loop {
         let notice = client.notice().map_err(|e| e.to_string())?;
         if let Some(v1::notice::Body::EventBlock(block)) = notice.body {
-            break block;
+            let rows: Vec<_> = EventBlock::parse(&block.columns)
+                .map_err(|e| e.to_string())?
+                .rows()
+                .collect();
+            if rows.iter().any(|row| row.port == port) || Instant::now() > deadline {
+                break (block, rows);
+            }
         }
     };
-    let live_rows: Vec<_> = EventBlock::parse(&live.columns)
-        .map_err(|e| e.to_string())?
-        .rows()
-        .collect();
     daemon.stop()?;
     let found = format!(
         "messages {from_messages:?}\nblock {from_block:?}\nlive {live_rows:?} {:?}",
@@ -215,7 +220,7 @@ pub fn events_come_as_columnar_blocks() -> Result<(), String> {
         live.dictionary.as_ref().is_some_and(|d| {
             d.ids
                 .iter()
-                .all(|id| live_rows.iter().all(|r| r.exe != *id))
+                .all(|id| live_rows.iter().all(|r| r.port != port || r.exe != *id))
         }),
         "the live block repeated a string this connection was sent already",
         &found,

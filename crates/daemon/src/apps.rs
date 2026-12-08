@@ -183,23 +183,43 @@ fn read_dpkg(owners: &mut HashMap<Box<str>, Arc<str>>) {
     }
 }
 
+/// rpm's file list, read as it comes: on a desktop it is megabytes, of which a few thousand programs are kept, and
+/// a buffer of all of it would stay in the daemon's heap after it is freed.
 fn read_rpm(owners: &mut HashMap<Box<str>, Arc<str>>) {
+    use std::io::BufRead;
     if !Path::new(RPM).is_dir() {
         return;
     }
-    let Ok(output) = std::process::Command::new("rpm")
+    let Ok(mut child) = std::process::Command::new("rpm")
         .args(["-qa", "--queryformat", "[%{FILENAMES}\\t%{=NAME}\\n]"])
-        .output()
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
     else {
         return;
     };
-    for line in String::from_utf8_lossy(&output.stdout).lines() {
-        if let Some((path, name)) = line.split_once('\t')
-            && is_program(path)
+    if let Some(stdout) = child.stdout.take() {
+        let mut reader = std::io::BufReader::new(stdout);
+        let mut line = Vec::new();
+        let mut name: Arc<str> = Arc::from("");
+        while reader
+            .read_until(b'\n', &mut line)
+            .is_ok_and(|read| read > 0)
         {
-            owners.insert(Box::from(path), Arc::from(name));
+            if let Ok(text) = std::str::from_utf8(&line)
+                && let Some((path, package)) = text.trim_end_matches('\n').split_once('\t')
+                && is_program(path)
+            {
+                // A package's files come together: its name is shared by them.
+                if *name != *package {
+                    name = Arc::from(package);
+                }
+                owners.insert(Box::from(path), Arc::clone(&name));
+            }
+            line.clear();
         }
     }
+    let _ = child.wait();
 }
 
 /// The identities of a host process running `exe`, with cgroup `cgroup` (`/proc/<pid>/cgroup`'s text).
