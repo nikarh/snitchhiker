@@ -253,6 +253,14 @@ fn fcm_pushes(received: &Received) -> Vec<v1::PushMessage> {
         .collect()
 }
 
+/// Both devices were told the node is online (the `UnifiedPush` one's push can arrive a moment after the FCM one's).
+fn told_online(received: &Received) -> bool {
+    fcm_pushes(received)
+        .iter()
+        .any(|m| m.kind() == v1::PushKind::Online)
+        && unified_pushes(received).len() >= 3
+}
+
 /// The bodies posted to the `UnifiedPush` endpoint, in order.
 fn unified_pushes(received: &Received) -> Vec<(String, Vec<u8>)> {
     received
@@ -346,7 +354,7 @@ pub fn devices_are_woken_and_told_when_the_node_goes() -> Result<(), String> {
     wait_for(kind(v1::PushKind::Offline), Duration::from_secs(20));
     let offline = fcm_pushes(&received);
     daemon.restart(&settings)?;
-    wait_for(kind(v1::PushKind::Online), Duration::from_secs(20));
+    wait_for(|| told_online(&received), Duration::from_secs(20));
     let back = fcm_pushes(&received);
     let ups = unified_pushes(&received);
     drop(daemon);
