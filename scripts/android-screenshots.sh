@@ -136,12 +136,13 @@ for size in phone tablet; do
     shot nodes
     open_until snitchhiker-e2e Prompts
     # A prompt waiting: a connection no rule decides.
-    # (to a documentation address: a real name would resolve to a real one, shown on the prompt). An answer an earlier
+    # (to a documentation address: a real name would resolve to a real one, shown on the prompt; on a port other than
+    # 80 and 443, which wait for their first data to name them). An answer an earlier
     # pass's taps gave it is taken back first, and the notifications cleared, so that it is asked again.
     e2e/vm.sh node ssh 'for id in $(sudo snitchhiker rules | awk "/203\.0\.113\.50/ {print \$1}"); do
       sudo snitchhiker rules rm "$id" > /dev/null; done' > /dev/null
     adb shell service call notification 1 > /dev/null 2>&1 || true
-    e2e/vm.sh node ssh 'sudo setsid -f runuser -u mallory -- curl -s -m 60 http://203.0.113.50:443 >/dev/null 2>&1' > /dev/null
+    e2e/vm.sh node ssh 'sudo setsid -f runuser -u mallory -- curl -s -m 60 http://203.0.113.50:8443 >/dev/null 2>&1' > /dev/null
     tap Prompts
     wait_for /usr/bin/curl
     shot prompts
