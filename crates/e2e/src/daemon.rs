@@ -32,6 +32,39 @@ fn split(settings: &str) -> (&str, Option<&str>) {
     }
 }
 
+/// `snitchhikerd` as the installed service unit runs it: with only the capabilities of the unit's bounding set (so a
+/// capability the daemon needs and the unit doesn't grant fails here too), and its malloc arenas.
+pub(crate) fn snitchhikerd() -> Command {
+    let bounding = run(
+        "systemctl",
+        &[
+            "show",
+            "-p",
+            "CapabilityBoundingSet",
+            "--value",
+            "snitchhikerd",
+        ],
+    )
+    .unwrap_or_default();
+    let capabilities: Vec<String> = bounding
+        .split_whitespace()
+        .filter_map(|c| c.strip_prefix("cap_"))
+        .map(|c| format!("+{c}"))
+        .collect();
+    let mut command = if capabilities.is_empty() {
+        Command::new("snitchhikerd")
+    } else {
+        let mut command = Command::new("setpriv");
+        command
+            .arg(format!("--bounding-set=-all,{}", capabilities.join(",")))
+            .arg("--")
+            .arg("snitchhikerd");
+        command
+    };
+    command.env("MALLOC_ARENA_MAX", "2");
+    command
+}
+
 /// Waits up to `wait` for `child` to exit; kills it if it doesn't.
 fn reap(child: &mut Child, wait: Duration) -> bool {
     let deadline = Instant::now() + wait;
@@ -87,10 +120,8 @@ impl Running {
         .map_err(|e| e.to_string())?;
         prepare(&dir)?;
         let _ = std::fs::remove_file(PIDFILE);
-        let child = Command::new("snitchhikerd")
+        let child = snitchhikerd()
             .args(["--config", &config])
-            // As the service unit runs it.
-            .env("MALLOC_ARENA_MAX", "2")
             .stdout(Stdio::null())
             .stderr(std::fs::File::create(format!("{dir}/daemon.log")).map_err(|e| e.to_string())?)
             .spawn()
@@ -236,7 +267,7 @@ impl Running {
         )
         .map_err(|e| e.to_string())?;
         let _ = std::fs::remove_file(PIDFILE);
-        let child = Command::new("snitchhikerd")
+        let child = snitchhikerd()
             .args(["--config", &self.config])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -461,7 +492,7 @@ pub fn fail_closed_gives_up_on_a_crash_loop() -> Result<(), String> {
     let _ = std::fs::remove_file(format!("{DIR}/crash-loop/crashes"));
     let mut seen = Vec::new();
     for result in ["signal", "core-dump", "oom-kill"] {
-        let output = Command::new("snitchhikerd")
+        let output = snitchhikerd()
             .args(["--config", &config, "cleanup"])
             .env("SERVICE_RESULT", result)
             .output()
