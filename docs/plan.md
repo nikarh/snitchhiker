@@ -1623,7 +1623,11 @@ instead of being found in production.
     preallocated slots and explicit eviction. They never rehash on the hot path.
 - **Parallel queues.** Several NFQUEUE queues with nftables `fanout`, balanced by flow hash, one worker thread each.
 - **Nothing blocks a verdict.** Events leave through a bounded single-producer queue per worker to the writer thread.
-  If it is full, the event is counted as dropped and an alert is raised; the packet is never delayed.
+  If it is full, the event goes to the spill: preallocated slots, one per kind of connection (alike in everything
+  the rollups keep), each with a count. The writer records each kind as one event that stands for all of them in the
+  rollups and totals. A burst, such as a load test against a local service, then keeps its counts and loses only its
+  individual rows. Only an event unlike every kind the full spill holds is dropped, which raises an alert. The packet
+  is never delayed.
 - **Logging** on the hot path is level-gated before any formatting happens.
 - **Enforced:** a test allocator counts allocations around the decision loop and CI fails on any allocation after
   warm-up. Criterion benchmarks track latency, with regression thresholds.

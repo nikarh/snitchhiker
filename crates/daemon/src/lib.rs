@@ -40,6 +40,7 @@ pub mod router;
 pub mod runtime;
 pub mod sni;
 pub mod sockets;
+pub mod spill;
 pub mod stepup;
 pub mod store;
 pub mod system;
