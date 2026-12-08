@@ -11,7 +11,7 @@ use snitchhiker_client::{ADMIN_SOCKET, Client};
 use snitchhiker_proto::v1;
 
 use crate::daemon::Running;
-use crate::util::check;
+use crate::util::{check, run};
 
 const ASK: &str =
     "mode = \"enforce\"\nno_match = \"ask\"\nno_client = \"deny\"\non_timeout = \"deny\"\n";
@@ -52,9 +52,9 @@ pub(crate) fn listening() -> Result<Client, String> {
     Ok(client)
 }
 
-/// The next prompt notice about mallory's connections (resolutions, and prompts about the system's own traffic, such
-/// as its time daemon's, are skipped).
-pub(crate) fn next_prompt(client: &mut Client) -> Result<v1::Prompt, String> {
+/// The next prompt notice about mallory's connections to `port` (resolutions, and prompts about other traffic, such as
+/// the system's time daemon's or what an earlier scenario left connecting, are skipped).
+pub(crate) fn next_prompt(client: &mut Client, port: u16) -> Result<v1::Prompt, String> {
     let mallory = nix::unistd::User::from_name("mallory")
         .map_err(|e| e.to_string())?
         .ok_or("no mallory user")?
@@ -66,6 +66,7 @@ pub(crate) fn next_prompt(client: &mut Client) -> Result<v1::Prompt, String> {
             .map_err(|e| format!("waiting for a prompt: {e}"))?;
         if let Some(v1::notice::Body::Prompt(prompt)) = notice.body
             && prompt.uid == mallory
+            && prompt.port == u32::from(port)
         {
             return Ok(prompt);
         }
@@ -88,7 +89,7 @@ pub fn an_answer_decides_and_leaves_a_rule() -> Result<(), String> {
     let mut daemon = Running::start("prompt-answer", ASK)?;
     let mut client = listening()?;
     let connecting = mallory_connect(port, 10)?;
-    let prompt = next_prompt(&mut client)?;
+    let prompt = next_prompt(&mut client, port)?;
     // The connection waits while nobody has answered.
     thread::sleep(Duration::from_millis(500));
     client
@@ -158,7 +159,7 @@ pub fn unanswered_prompts_time_out() -> Result<(), String> {
     let mut client = listening()?;
     let start = Instant::now();
     let connecting = mallory_connect(port, 6)?;
-    let prompt = next_prompt(&mut client)?;
+    let prompt = next_prompt(&mut client, port)?;
     let resolution = next_resolution(&mut client)?;
     let waited = start.elapsed();
     let result = output(connecting)?;
@@ -187,7 +188,7 @@ pub fn the_same_connections_share_a_prompt() -> Result<(), String> {
     let mut client = listening()?;
     let first = mallory_connect(port, 10)?;
     let second = mallory_connect(port, 10)?;
-    let prompt = next_prompt(&mut client)?;
+    let prompt = next_prompt(&mut client, port)?;
     thread::sleep(Duration::from_millis(500));
     let listed = client
         .call(v1::request::Method::ListPrompts(v1::ListPrompts {}))
@@ -209,13 +210,19 @@ pub fn the_same_connections_share_a_prompt() -> Result<(), String> {
         return Err("not a prompt list".to_owned());
     };
     let found = format!("{listed:?}\n{first}{second}{rules}");
+    // The system's own traffic may be waiting too: the prompts looked at are those to this port.
+    let mine: Vec<_> = listed
+        .prompts
+        .iter()
+        .filter(|p| p.port == u32::from(port))
+        .collect();
     check(
-        listed.prompts.len() == 1,
+        mine.len() == 1,
         "the connections got separate prompts",
         &found,
     )?;
     check(
-        listed.prompts.first().is_some_and(|p| p.waiting >= 2),
+        mine.first().is_some_and(|p| p.waiting >= 2),
         "the prompt doesn't count both",
         &found,
     )?;
@@ -272,13 +279,15 @@ pub fn versions_of_a_program_share_a_prompt() -> Result<(), String> {
     let mut daemon = Running::start("prompt-versions", ASK)?;
     let mut client = listening()?;
     let mut old = mallory_curl(&format!("{dir}/1.0.0"), port)?;
-    let opened = next_prompt(&mut client)?;
+    let opened = next_prompt(&mut client, port)?;
     let mut new = mallory_curl(&format!("{dir}/1.0.1"), port)?;
     // The second version joins: the prompt is sent again with both.
-    let grown = next_prompt(&mut client)?;
+    let grown = next_prompt(&mut client, port)?;
     let listed = client
         .call(v1::request::Method::ListPrompts(v1::ListPrompts {}))
         .map_err(|e| e.to_string())?;
+    // runuser stays the programs' parent: killing it leaves them connecting, into the next scenario.
+    let _ = run("pkill", &["-f", dir]);
     let _ = (old.kill(), new.kill(), old.wait(), new.wait());
     daemon.stop()?;
     let v1::response::Result::Prompts(listed) = listed else {
@@ -286,7 +295,13 @@ pub fn versions_of_a_program_share_a_prompt() -> Result<(), String> {
     };
     let found = format!("{opened:?}\n{grown:?}\n{listed:?}");
     check(
-        listed.prompts.len() == 1 && grown.id == opened.id,
+        listed
+            .prompts
+            .iter()
+            .filter(|p| p.port == u32::from(port))
+            .count()
+            == 1
+            && grown.id == opened.id,
         "the versions got separate prompts",
         &found,
     )?;
@@ -313,9 +328,9 @@ pub fn a_rule_settles_the_prompts_it_decides() -> Result<(), String> {
     let mut daemon = Running::start("prompt-settle", ASK)?;
     let mut client = listening()?;
     let first = mallory_connect(first_port, 10)?;
-    let prompt = next_prompt(&mut client)?;
+    let prompt = next_prompt(&mut client, first_port)?;
     let second = mallory_connect(second_port, 10)?;
-    let other = next_prompt(&mut client)?;
+    let other = next_prompt(&mut client, second_port)?;
     // A rule for the program to 127.0.0.1 on any port: it decides the other prompt too.
     client
         .call(v1::request::Method::AnswerPrompt(v1::AnswerPrompt {
@@ -369,7 +384,7 @@ pub fn a_prompt_is_given_more_time() -> Result<(), String> {
     )?;
     let mut client = listening()?;
     let connecting = mallory_connect(port, 15)?;
-    let prompt = next_prompt(&mut client)?;
+    let prompt = next_prompt(&mut client, port)?;
     let until_ms = prompt.expires_ms + 4000;
     client
         .call(v1::request::Method::ExtendPrompt(v1::ExtendPrompt {
@@ -377,7 +392,7 @@ pub fn a_prompt_is_given_more_time() -> Result<(), String> {
             until_ms,
         }))
         .map_err(|e| format!("extending: {e}"))?;
-    let extended = next_prompt(&mut client)?;
+    let extended = next_prompt(&mut client, port)?;
     // Past its first timeout, it still waits: the answer decides it.
     thread::sleep(Duration::from_secs(3));
     client
