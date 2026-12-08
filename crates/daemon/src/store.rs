@@ -8,7 +8,7 @@ use snitchhiker_core::envelope::Envelope;
 use std::collections::HashMap;
 use std::path::Path;
 
-use rusqlite::{Connection, OptionalExtension as _, params};
+use rusqlite::{Connection, OptionalExtension as _, Transaction, TransactionBehavior, params};
 use snitchhiker_core::query::{self, EventFilter, SqlValue};
 
 use crate::alerts::{AlertRule, NewAlert, StoredAlert};
@@ -1224,10 +1224,7 @@ impl Store {
         &mut self,
         change: impl FnOnce(&Self) -> Result<T, E>,
     ) -> Result<T, E> {
-        let transaction = self
-            .connection
-            .unchecked_transaction()
-            .map_err(Error::from)?;
+        let transaction = write_transaction(&self.connection).map_err(Error::from)?;
         let result = change(self)?;
         transaction.commit().map_err(Error::from)?;
         Ok(result)
@@ -1631,7 +1628,7 @@ impl Store {
         let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         let version = usize::try_from(version).unwrap_or(0);
         for (index, migration) in MIGRATIONS.iter().enumerate().skip(version) {
-            let transaction = connection.unchecked_transaction()?;
+            let transaction = write_transaction(&connection)?;
             transaction.execute_batch(migration)?;
             transaction.pragma_update(
                 None,
@@ -1800,7 +1797,7 @@ impl Store {
         // The batch's rollups, summed before they are written: a burst of the same connection is one row.
         let mut rollups: HashMap<RollupKey, i64> = HashMap::new();
         let mut by: HashMap<(i64, u64, i64, u8), i64> = HashMap::new();
-        let transaction = self.connection.unchecked_transaction()?;
+        let transaction = write_transaction(&self.connection)?;
         for event in events {
             let (exe, new_exe) = intern(
                 &self.connection,
@@ -2532,7 +2529,7 @@ impl Store {
 
     /// Records a socket's byte counts (totals so far) on its newest event.
     pub fn record_bytes(&mut self, counts: &[(u64, u64, u64)]) -> Result<(), Error> {
-        let transaction = self.connection.unchecked_transaction()?;
+        let transaction = write_transaction(&self.connection)?;
         {
             let mut find = self.connection.prepare_cached(sql("events.by_cookie")?)?;
             let mut update = self.connection.prepare_cached(sql("events.bytes_of")?)?;
@@ -2919,6 +2916,13 @@ fn write_rollups(
     }
     drop(add);
     Ok(())
+}
+
+/// A transaction that writes: it takes the write lock at its start, waiting for it as `busy_timeout` says. A deferred
+/// one reads first and asks for the lock on its first write, and SQLite fails that at once, without waiting, while
+/// another connection writes.
+fn write_transaction(connection: &Connection) -> rusqlite::Result<Transaction<'_>> {
+    Transaction::new_unchecked(connection, TransactionBehavior::Immediate)
 }
 
 /// A `rollups` row's key: hour, program, host, port, protocol, user, action, container.
