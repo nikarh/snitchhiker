@@ -23,8 +23,8 @@ pub fn authorize(pidfd: &OwnedFd, uid: u32, message: &str) -> Result<bool, Strin
         let authority = AuthorityProxy::new(&connection)
             .await
             .map_err(|e| format!("polkit: {e}"))?;
-        let subject =
-            Subject::new_for_owner(pidfd, uid).map_err(|e| format!("polkit subject: {e}"))?;
+        // polkit reads a process's uid as a signed 32-bit integer
+        let subject = Subject::new_for_owner(pidfd, uid.cast_signed());
         let details = HashMap::from([("polkit.message", message)]);
         let result = authority
             .check_authorization(
