@@ -40,3 +40,9 @@ over a million events.
 `#[expect(unsafe_code, reason = "...")]` and a `// SAFETY:` comment, and list the place here:
 
 - (none yet)
+
+## Dependencies
+
+- `site/package.json` `overrides` force fixed versions of vulnerable transitive dependencies whose dependents
+  haven't caught up yet (css-select and css-what under svgo). Drop an override once the dependent requires a fixed
+  version itself.
