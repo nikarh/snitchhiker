@@ -14,13 +14,6 @@ yanked = "deny"
 # Unmaintained crates in the desktop app's toolkit (gpui-pre, gpui-component), none in the daemon. No known
 # vulnerability; they go when the toolkit drops them.
 ignore = [
-  { id = "RUSTSEC-2024-0384", reason = "instant: through gpui-component" },
-  { id = "RUSTSEC-2024-0436", reason = "paste: through gpui-pre" },
-  { id = "RUSTSEC-2026-0206", reason = "rustybuzz: gpui-pre's text shaping" },
-  { id = "RUSTSEC-2026-0192", reason = "ttf-parser: gpui-pre's fonts" },
-  { id = "RUSTSEC-2026-0370", reason = "zvariant 5: gpui-pre's zbus 5 (the daemon is on zbus 6)" },
-  { id = "RUSTSEC-2026-0371", reason = "zbus_names 4: gpui-pre's zbus 5" },
-  { id = "RUSTSEC-2026-0372", reason = "zvariant_derive 5: gpui-pre's zbus 5" },
   { id = "RUSTSEC-2026-0543", reason = "chrono, unmaintained: gpui-pre's and gpui-component's dates (the app formats local times with it too)" },
 ]
 
@@ -51,7 +44,6 @@ skip-tree = [
   { crate = "gpui-pre", reason = "the desktop app's toolkit" },
   { crate = "gpui-pre-platform", reason = "the desktop app's toolkit" },
   { crate = "gpui-pre-linux", reason = "the desktop app's toolkit" },
-  { crate = "aes-gcm@0.10.3", reason = "iroh's QUIC (noq-proto) is a release behind the daemon on the RustCrypto AEADs" },
 ]
 skip = [
   { crate = "lru@0.18.5", reason = "iroh's DNS resolver is a major behind its relay on lru" },
