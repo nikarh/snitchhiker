@@ -11109,15 +11109,16 @@ dependencies = [
 
 [[package]]
 name = "zbus_polkit"
-version = "6.0.0"
+version = "7.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "493c2474ae7bd12adcda9daabda8b7db0a8c95b4563876edf0f34afaf5f9e74e"
+checksum = "67f1fbcf40945f15794d65abbf380bf84e9d165fa5b4691f3cadf1726e68b361"
 dependencies = [
  "bitflags 2.13.2",
  "serde",
  "serde_repr",
  "static_assertions",
  "zbus 6.6.0",
+ "zcheapstr",
 ]
 
 [[package]]
