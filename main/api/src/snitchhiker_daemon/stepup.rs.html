@@ -23,8 +23,8 @@
 <a href=#23 id=23 data-nosnippet>23</a>        <span class="kw">let </span>authority = AuthorityProxy::new(<span class="kw-2">&amp;</span>connection)
 <a href=#24 id=24 data-nosnippet>24</a>            .<span class="kw">await
 <a href=#25 id=25 data-nosnippet>25</a>            </span>.map_err(|e| <span class="macro">format!</span>(<span class="string">"polkit: {e}"</span>))<span class="question-mark">?</span>;
-<a href=#26 id=26 data-nosnippet>26</a>        <span class="kw">let </span>subject =
-<a href=#27 id=27 data-nosnippet>27</a>            Subject::new_for_owner(pidfd, uid).map_err(|e| <span class="macro">format!</span>(<span class="string">"polkit subject: {e}"</span>))<span class="question-mark">?</span>;
+<a href=#26 id=26 data-nosnippet>26</a>        <span class="comment">// polkit reads a process's uid as a signed 32-bit integer
+<a href=#27 id=27 data-nosnippet>27</a>        </span><span class="kw">let </span>subject = Subject::new_for_owner(pidfd, uid.cast_signed());
 <a href=#28 id=28 data-nosnippet>28</a>        <span class="kw">let </span>details = HashMap::from([(<span class="string">"polkit.message"</span>, message)]);
 <a href=#29 id=29 data-nosnippet>29</a>        <span class="kw">let </span>result = authority
 <a href=#30 id=30 data-nosnippet>30</a>            .check_authorization(
