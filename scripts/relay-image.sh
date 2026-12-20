@@ -17,7 +17,7 @@ cd "$(dirname "$0")/.."
 # The files of one platform, as rootfs-<amd64|arm64>/ in the context.
 layout() {
   local context=$1 platform=$2 binary=$3 ca=$4 rootfs
-  if ! file "${binary}" | grep -q "statically linked\|static-pie linked"; then
+  if ! grep -q "statically linked\|static-pie linked" < <(file "${binary}"); then
     echo "${binary} isn't statically linked: build it for the musl target" >&2
     exit 1
   fi

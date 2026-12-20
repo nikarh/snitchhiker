@@ -213,7 +213,7 @@ running=$(adb shell pidof dev.nikarh.snitchhiker || true)
 e2e/vm.sh node ssh 'sudo setsid -f runuser -u mallory -- curl -s -m 55 http://203.0.113.60:8445 >/dev/null 2>&1' > /dev/null
 for _ in $(seq 25); do
   sleep 2
-  adb shell dumpsys notification --noredact | grep -q "curl wants to connect" && break
+  grep -q "curl wants to connect" < <(adb shell dumpsys notification --noredact) && break
 done
 adb shell cmd statusbar expand-notifications
 sleep 2
@@ -242,7 +242,7 @@ notifications() { adb shell dumpsys notification --noredact | grep -E 'android\.
 e2e/vm.sh node ssh 'sudo systemctl stop snitchhikerd' > /dev/null
 for _ in $(seq 40); do
   sleep 5
-  notifications | grep -q "is offline" && break
+  grep -q "is offline" < <(notifications) && break
 done
 out=$(notifications)
 if grep -q "snitchhiker-e2e is offline" <<< "${out}" && grep -q "the daemon was stopped" <<< "${out}"; then
@@ -253,7 +253,7 @@ fi
 e2e/vm.sh node ssh 'sudo systemctl start snitchhikerd' > /dev/null
 for _ in $(seq 20); do
   sleep 3
-  notifications | grep -q "is back online" && break
+  grep -q "is back online" < <(notifications) && break
 done
 out=$(notifications)
 if grep -q "snitchhiker-e2e is back online" <<< "${out}"; then
