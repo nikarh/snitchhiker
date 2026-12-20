@@ -21,7 +21,12 @@ val releaseKeystore: String? = System.getenv("ANDROID_KEYSTORE")?.takeIf { it.is
 
 android {
     namespace = "dev.nikarh.snitchhiker.app"
-    compileSdk = 37
+    // The android-37.2 platform `mise run android:sdk` installs: Compose 1.13 needs 37.1 or later.
+    compileSdk {
+        version = release(37) {
+            minorApiLevel = 2
+        }
+    }
 
     defaultConfig {
         applicationId = "dev.nikarh.snitchhiker"
