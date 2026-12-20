@@ -66,8 +66,10 @@ struct {
 	__uint(max_entries, 1 << 20);
 } resolutions SEC(".maps");
 
+// BPF_KPROBE and BPF_KRETPROBE, not BPF_UPROBE and BPF_URETPROBE: libbpf 1.0 defines those as these same macros,
+// and the releases build on Ubuntu 22.04 (for its older glibc), whose libbpf 0.5 has only these.
 SEC("uprobe")
-int BPF_UPROBE(on_getaddrinfo, const char *node, const char *service, const void *hints, void **res)
+int BPF_KPROBE(on_getaddrinfo, const char *node, const char *service, const void *hints, void **res)
 {
 	if (!node || !res)
 		return 0;
@@ -79,7 +81,7 @@ int BPF_UPROBE(on_getaddrinfo, const char *node, const char *service, const void
 }
 
 SEC("uretprobe")
-int BPF_URETPROBE(on_getaddrinfo_return, int ret)
+int BPF_KRETPROBE(on_getaddrinfo_return, int ret)
 {
 	__u64 pid_tgid = bpf_get_current_pid_tgid();
 	struct call *call = bpf_map_lookup_elem(&calls, &pid_tgid);
