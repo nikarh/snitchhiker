@@ -88,7 +88,7 @@ tap() {
 wait_for() {
   for _ in $(seq 30); do
     adb shell uiautomator dump /sdcard/ui.xml > /dev/null
-    adb shell cat /sdcard/ui.xml | grep -q "text=\"$1\"" && return 0
+    grep -q "text=\"$1\"" < <(adb shell cat /sdcard/ui.xml) && return 0
     sleep 1
   done
   echo "\"$1\" never appeared" >&2
@@ -99,7 +99,7 @@ open_until() {
   for _ in 1 2 3 4 5; do
     tap "$1" || true
     adb shell uiautomator dump /sdcard/ui.xml > /dev/null
-    adb shell cat /sdcard/ui.xml | grep -q "text=\"$2\"" && return 0
+    grep -q "text=\"$2\"" < <(adb shell cat /sdcard/ui.xml) && return 0
   done
   echo "tapping \"$1\" never showed \"$2\"" >&2
   return 1
@@ -153,7 +153,7 @@ for size in phone tablet; do
     for page in Explorer "Containers & VMs" Blocklists "Rules check" "Alert rules" Settings; do
       # Back from a page may leave the node for the list of nodes: into the node again.
       adb shell uiautomator dump /sdcard/ui.xml > /dev/null
-      adb shell cat /sdcard/ui.xml | grep -q 'text="More"' || open_until snitchhiker-e2e More
+      grep -q 'text="More"' < <(adb shell cat /sdcard/ui.xml) || open_until snitchhiker-e2e More
       tap More
       tap "${page}"
       shot "$(tr 'A-Z &' 'a-z-' <<< "${page}" | tr -s '-')"

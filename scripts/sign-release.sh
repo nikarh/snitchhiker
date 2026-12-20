@@ -26,6 +26,8 @@ gpg_() { gpg --batch --yes --pinentry-mode loopback --passphrase-fd 0 "$@" <<<"$
 gpg_ --armor --detach-sign --output "${out}/SHA256SUMS.asc" "${out}/SHA256SUMS"
 cat "${out}/SHA256SUMS"
 
+# None for the `latest` pre-release, which has no repositories.
+shopt -s nullglob
 for dir in "${repos}"/*/; do
   name=$(basename "${dir}")
   [[ -f "${dir}/sign" ]] || continue

@@ -233,7 +233,7 @@ click 977 89
 sleep 2
 shot preview
 click 972 555
-for _ in $(seq 20); do snitchhiker rules | grep -q OpenSnitch/ && break; sleep 0.5; done
+for _ in $(seq 20); do grep -q OpenSnitch/ < <(snitchhiker rules) && break; sleep 0.5; done
 { snitchhiker rules; snitchhiker system; } > /tmp/desktop-result.txt' >/dev/null 2>&1
 out=$(result)
 if grep -q "OpenSnitch/000-allow-curl" <<<"${out}" && ! grep -q "002-lists" <<<"${out}" && grep -q "system firewall off" <<<"${out}"; then

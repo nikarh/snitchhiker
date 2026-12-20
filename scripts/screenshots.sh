@@ -112,7 +112,7 @@ done
 sleep 7
 # Two versions of a program, an old session still on the one before: one prompt, in the prompt window (floating in
 # the bottom right corner, as the sway rule of scripts/ui-vm.sh says), its Program menu open.
-# The address doesn't answer: a port other than 80 and 443, which wait for their first data to name them.
+# The address does not answer: a port other than 80 and 443, which wait for their first data to name them.
 bus=$(cat /run/user/$uid/bus-address)
 claude=/home/mallory/.local/share/claude/versions
 install -d -o mallory "$claude"

@@ -61,7 +61,7 @@ pkill -f /opt/tool/versions || true
 systemctl restart snitchhikerd
 if [ -n '${SNITCHHIKER_UI_REMOTE:-}' ]; then
   systemctl start snitchhiker-remote
-  for _ in \$(seq 100); do snitchhiker devices | grep -q '^this node' && break; sleep 0.1; done
+  for _ in \$(seq 100); do grep -q '^this node' < <(snitchhiker devices) && break; sleep 0.1; done
 fi
 # Before the app starts (SNITCHHIKER_UI_BEFORE): history seeded into the node, rules made, for the app to load.
 ${SNITCHHIKER_UI_BEFORE:-}
