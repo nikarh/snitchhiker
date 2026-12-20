@@ -44,6 +44,13 @@ updates:
       interval: "weekly"
     cooldown:
       default-days: 7
+    ignore:
+      # Kotlin stays on 2.4: CodeQL's Kotlin extractor (CodeQL 2.27) supports versions below 2.4.30 only, and code
+      # scanning of the app would fail on every push. Lift this once CodeQL supports 2.5.
+      - dependency-name: "org.jetbrains.kotlin.*"
+        versions: [">= 2.5.0"]
+      - dependency-name: "org.jetbrains.kotlin:*"
+        versions: [">= 2.5.0"]
     groups:
       android-minor-patch:
         update-types: ["minor", "patch"]
