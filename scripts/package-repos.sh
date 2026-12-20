@@ -1,15 +1,19 @@
 #!/usr/bin/env bash
-# Builds a signed package repository of one format from the packages scripts/package.sh made, with that format's own
-# tools (run where they are: an Arch, Debian or Fedora system or container):
+# Builds a package repository of one format from the packages scripts/package.sh made, with that format's own tools
+# (run where they are: an Arch, Debian or Fedora system or container):
 #
 #   scripts/package-repos.sh arch <packages dir> <repository dir>    repo-add (pacman)
 #   scripts/package-repos.sh apt  <packages dir> <repository dir>    apt-ftparchive (apt-utils)
 #   scripts/package-repos.sh rpm  <packages dir> <repository dir>    createrepo_c, rpmsign (rpm-sign)
 #
-# SNITCHHIKER_REPO_KEY names the GnuPG key that signs (the release key in CI); its secret part must be usable without
-# a prompt (gpg-agent with the passphrase preset). The layout, under the repository dir:
+# With SNITCHHIKER_REPO_KEY, the GnuPG key it names signs the repository here (the e2e suite, with a throwaway key);
+# its secret part must be usable without a prompt (gpg-agent with the passphrase preset). Without it (Publish, which
+# keeps the release key away from these tools), nothing is signed: <repository dir>/sign lists what to sign, for
+# scripts/sign-release.sh (`detach <file>` for <file>.sig, `clearsign <dir>/Release` for <dir>/InRelease, `armor
+# <file>` for <file>.gpg, `asc <file>` for <file>.asc), and the rpms must be signed already (rpmsign). The layout,
+# under the repository dir:
 #
-#   arch/<x86_64|aarch64>/snitchhiker.db (+ .sig), the packages and their .sig
+#   arch/<x86_64|aarch64>/snitchhiker.db (+ .sig), snitchhiker.files (+ .sig), the packages and their .sig
 #   apt/dists/stable/{Release,Release.gpg,InRelease,main/binary-<amd64|arm64>/Packages(.gz)}, apt/pool/main/*.deb
 #   rpm/<x86_64|aarch64>/*.rpm (signed), repodata/ with repomd.xml.asc
 #
@@ -19,9 +23,26 @@ set -euo pipefail
 format=${1:?usage: $0 <arch|apt|rpm> <packages dir> <repository dir>}
 packages=$(realpath "${2:?}")
 repo=${3:?}
-key=${SNITCHHIKER_REPO_KEY:?the key to sign with}
+key=${SNITCHHIKER_REPO_KEY:-}
 mkdir -p "${repo}"
 repo=$(realpath "${repo}")
+[[ -n "${key}" ]] || : > "${repo}/sign"
+
+# Signs <file> (<mode> as in sign-release.sh) with the key, or adds it to the list of what to sign.
+sign() {
+  local mode=$1 file=$2
+  if [[ -z "${key}" ]]; then
+    echo "${mode} ${file#"${repo}"/}" >> "${repo}/sign"
+    return
+  fi
+  local gpg=(gpg --batch --yes --local-user "${key}")
+  case "${mode}" in
+    detach) "${gpg[@]}" --detach-sign --output "${file}.sig" "${file}" ;;
+    clearsign) "${gpg[@]}" --clearsign --output "$(dirname "${file}")/InRelease" "${file}" ;;
+    armor) "${gpg[@]}" --armor --detach-sign --output "${file}.gpg" "${file}" ;;
+    asc) "${gpg[@]}" --armor --detach-sign --output "${file}.asc" "${file}" ;;
+  esac
+}
 
 case "${format}" in
   arch)
@@ -30,11 +51,23 @@ case "${format}" in
       dir="${repo}/arch/${arch}"
       mkdir -p "${dir}"
       cp "${package}" "${dir}/"
-      gpg --batch --yes --local-user "${key}" --detach-sign --output "${dir}/$(basename "${package}").sig" \
-        "${dir}/$(basename "${package}")"
+      sign detach "${dir}/$(basename "${package}")"
     done
     for dir in "${repo}"/arch/*/; do
-      (cd "${dir}" && repo-add --quiet --sign --key "${key}" snitchhiker.db.tar.gz ./*.pkg.tar.zst)
+      dir=${dir%/}
+      if [[ -n "${key}" ]]; then
+        (cd "${dir}" && repo-add --quiet --sign --key "${key}" snitchhiker.db.tar.gz ./*.pkg.tar.zst)
+        continue
+      fi
+      (cd "${dir}" && repo-add --quiet snitchhiker.db.tar.gz ./*.pkg.tar.zst)
+      # Files rather than repo-add's links, each signed, as repo-add --sign leaves them (pacman reads
+      # snitchhiker.db and its .sig).
+      for name in snitchhiker.db snitchhiker.files; do
+        rm "${dir}/${name}"
+        cp "${dir}/${name}.tar.gz" "${dir}/${name}"
+        sign detach "${dir}/${name}"
+        sign detach "${dir}/${name}.tar.gz"
+      done
     done
     ;;
   apt)
@@ -56,8 +89,8 @@ case "${format}" in
       -o "APT::FTPArchive::Release::Architectures=amd64 arm64" \
       -o APT::FTPArchive::Release::Components=main \
       release dists/stable > dists/stable/Release
-    gpg --batch --yes --local-user "${key}" --clearsign --output dists/stable/InRelease dists/stable/Release
-    gpg --batch --yes --local-user "${key}" --armor --detach-sign --output dists/stable/Release.gpg dists/stable/Release
+    sign clearsign "${repo}/apt/dists/stable/Release"
+    sign armor "${repo}/apt/dists/stable/Release"
     ;;
   rpm)
     for package in "${packages}"/*.rpm; do
@@ -66,10 +99,9 @@ case "${format}" in
       cp "${package}" "${repo}/rpm/${arch}/"
     done
     for dir in "${repo}"/rpm/*/; do
-      rpmsign --define "_gpg_name ${key}" --addsign "${dir}"*.rpm > /dev/null
+      [[ -z "${key}" ]] || rpmsign --define "_gpg_name ${key}" --addsign "${dir}"*.rpm > /dev/null
       createrepo_c --quiet "${dir}"
-      gpg --batch --yes --local-user "${key}" --armor --detach-sign --output "${dir}repodata/repomd.xml.asc" \
-        "${dir}repodata/repomd.xml"
+      sign asc "${dir}repodata/repomd.xml"
     done
     ;;
   *)

@@ -7,10 +7,28 @@
    are kept and that the older and newer command lines and daemons understand each other.
 1. Run the **Create a release PR** workflow (Actions → Create a release PR → patch / minor / major). It bumps the
    workspace version in `Cargo.toml` (every crate inherits it), regenerates `CHANGELOG.md` with git-cliff from the
-   conventional commits, and opens a pull request titled `Release vX.Y.Z` with the release notes as its body.
-2. Review and merge it. The **Release** workflow tags the merge commit and creates the GitHub release with the notes.
-3. The **Publish** workflow builds the binaries for x86_64 and aarch64 on the oldest supported Ubuntu (so they run
-   with glibc 2.35 or newer), writes `SHA256SUMS` and its GPG signature, and uploads everything to the release.
+   conventional commits, and opens a pull request titled `Release vX.Y.Z` (branch `release`, label `release`) with the
+   release notes as its body. GitHub holds the checks of a pull request opened with `GITHUB_TOKEN` for approval, as
+   an outside contributor's: the workflow approves those of the commit it pushed.
+2. Review and merge it. The **Release** workflow tags the merge commit, creates the GitHub release with the notes,
+   calls **Publish** and starts **Docs** (`gh workflow run`): what `GITHUB_TOKEN` does starts no workflow by itself.
+3. **Publish** publishes only a tag whose commit is on `main`; every build checks out that commit. It builds the
+   binaries for x86_64 and aarch64 on the oldest supported Ubuntu (so they run with glibc 2.35 or newer) with
+   `cargo auditable`, their SBOMs (`<binary>.spdx.json`, Syft), the packages, the Android app (signed with apksigner),
+   and the relay image; writes `SHA256SUMS` and its GPG signature; uploads everything to the release; pushes the
+   image; attests the provenance of the files and the image and the SBOMs of the binaries and the image; and, for a
+   release, publishes the package repositories (below).
+
+Each job holds one credential at most, so that the tools a build runs never meet a secret or a token that can write:
+
+| Job | Holds | Runs |
+| --- | --- | --- |
+| gate, build, android, image-build, repo-prepare | a read-only token | cargo, Gradle, nfpm, syft, mise, the distributions' containers |
+| attest-build, attest-android, attest-image | the OIDC token (and `packages: write` for the image's) | `actions/attest` |
+| image-push | `packages: write` | skopeo |
+| sign-android | the app signing key, no token | the runner's apksigner and zipalign (its Android SDK) |
+| sign-rpms, sign | the GPG key, no token | the runner's rpmsign and gpg; `scripts/sign-release.sh` |
+| upload, pages | `contents: write` | gh; git (`scripts/docs-publish.sh`) |
 
 Every push to `main` also updates the `latest` pre-release (the **Latest** workflow): the tag moves to the new
 commit, the notes list the unreleased changes, and Publish uploads the same files, signed the same way, with the
@@ -27,12 +45,17 @@ the newest file:
 | `snitchhikerd-x86_64-linux-gnu`, `snitchhikerd-aarch64-linux-gnu` | The daemon and command line (one binary) |
 | `snitchhiker_amd64.deb`, `snitchhiker_arm64.deb` | Debian and Ubuntu packages: the binary, the systemd unit, the client group, the configuration |
 | `snitchhiker-x86_64.pkg.tar.zst`, `snitchhiker-aarch64.pkg.tar.zst` | The same for Arch Linux |
+| `snitchhiker-ui-*`, `snitchhiker-remote-*`, `snitchhiker-relay-*` | The desktop app, remote access and the relay, alone and as packages |
+| `snitchhiker-android-foss.apk`, `snitchhiker-android-play.apk` | The Android app |
+| `<binary>.spdx.json` | The SBOM of each binary |
 | `SHA256SUMS`, `SHA256SUMS.asc` | Checksums of all of the above and their detached GPG signature |
 
-More assets (the desktop app, the relay and its image, the Android app) are added as those parts land; see
-`docs/plan.md`.
+The relay image is `ghcr.io/nikarh/snitchhiker-relay` (amd64 and arm64): `X.Y.Z`, `X.Y` and `latest` for releases;
+`main`, `sha-<commit>` and the build's version for builds of main.
 
-Dependabot's pull requests are merged by the **Auto-merge** workflow once every required check is green.
+Dependabot's pull requests are merged by the **Auto-merge** workflow once every required check is green; its GitHub
+Actions updates are merged by hand after a look, since actions run next to the release secrets. Every update waits a
+week after its release (`cooldown`).
 
 ## Verifying downloads
 
@@ -44,25 +67,29 @@ gpg --verify SHA256SUMS.asc SHA256SUMS
 sha256sum --check --ignore-missing SHA256SUMS
 ```
 
+And where each file was built, and what it is made of:
+
+```sh
+gh attestation verify snitchhikerd-x86_64-linux-gnu -R nikarh/snitchhiker
+gh attestation verify snitchhikerd-x86_64-linux-gnu -R nikarh/snitchhiker --predicate-type https://spdx.dev/Document/v2.3
+```
+
 ## One-time setup
 
-### Release bot and the `release` environment
+### The `release` environment
 
-The release workflows act as a GitHub App (`nikarh-release-bot`), like the other nikarh repositories: the app needs
-*Contents* and *Pull requests* read & write, and to be installed on the repository. The `release` environment
-(Settings → Environments) only allows the `main` and `release` branches and `v*` tags, and holds these secrets:
+The workflows use their own `GITHUB_TOKEN`. The `release` environment (Settings → Environments) only allows the
+`main` branch and `v*` tags, and holds the signing keys:
 
 | Secret | Value |
 | --- | --- |
-| `APP_CLIENT_ID` | The app's client ID (`Iv…`, on the app's settings page) |
-| `APP_PRIVATE_KEY` | A private key of the app (PEM) |
-| `GPG_PRIVATE_KEY` | ASCII armored private key that signs `SHA256SUMS` |
+| `GPG_PRIVATE_KEY` | ASCII armored private key that signs `SHA256SUMS` and the package repositories |
 | `GPG_PASSPHRASE` | Its passphrase |
+| `ANDROID_KEYSTORE_BASE64` | The Android app's keystore (alias `snitchhiker`), base64 |
+| `ANDROID_KEYSTORE_PASSWORD` | Its password, also the key's |
 
-```sh
-gh secret set APP_CLIENT_ID --env release --repo nikarh/snitchhiker --body <client id>
-gh secret set APP_PRIVATE_KEY --env release --repo nikarh/snitchhiker < release-bot.private-key.pem
-```
+The Play build's Firebase project, when there is one, is in the repository variables `FCM_PROJECT_ID`, `FCM_APP_ID`,
+`FCM_API_KEY` and `FCM_SENDER_ID` (read by the build, which runs outside the environment).
 
 ### GPG signing key
 
@@ -80,9 +107,11 @@ secret-tool lookup service snitchhiker-release-gpg \
 
 ## Package repositories
 
-After a release's files are uploaded, the *Publish* workflow's last job builds the signed package repositories
-(`scripts/package-repos.sh`: apt with `apt-ftparchive`, pacman with `repo-add`, dnf with `createrepo_c`, each in its
-distribution's container) from the release's packages, signs them with the release key (the Release file, the
-pacman database and packages, the rpms and `repomd.xml`), and publishes them to GitHub Pages under `/repo/` beside
-the docs (`scripts/docs-publish.sh repo`). They hold the newest release only. The e2e suite installs through such a
-repository, made with a throwaway key, on every run.
+For a release, Publish also builds the signed package repositories and publishes them to GitHub Pages under `/repo/`
+beside the docs. They hold the newest release only. In four steps, so that the key never meets the distributions'
+tools: sign-rpms signs the rpms (the runner's `rpmsign`); repo-prepare builds the repositories unsigned
+(`scripts/package-repos.sh` without a key: apt with `apt-ftparchive`, pacman with `repo-add`, dnf with
+`createrepo_c`, each in its distribution's container, after checking the rpms' signatures with the published key)
+with the list of what to sign; sign signs them (the Release file, the pacman databases and packages, `repomd.xml`);
+pages publishes them (`scripts/docs-publish.sh repo`). The e2e suite installs through such a repository, made and
+signed in one go with a throwaway key, on every run.

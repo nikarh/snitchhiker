@@ -48,7 +48,7 @@ jobs:
       - name: API docs
         run: |
           cargo doc --locked --no-deps --workspace --exclude snitchhiker-e2e --exclude snitchhiker-ui --exclude snitchhiker-wire-bench
-          cp -r target/doc site/public/api
+          cp -R target/doc site/public/api
       - name: Build
         working-directory: site
         env:
