@@ -23,9 +23,10 @@ android {
     namespace = "dev.nikarh.snitchhiker.app"
     // The android-37.2 platform `mise run android:sdk` installs: Compose 1.13 needs 37.1 or later.
     compileSdk {
-        version = release(37) {
-            minorApiLevel = 2
-        }
+        version =
+            release(37) {
+                minorApiLevel = 2
+            }
     }
 
     defaultConfig {
