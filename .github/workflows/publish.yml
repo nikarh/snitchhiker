@@ -595,7 +595,7 @@ jobs:
           # shellcheck disable=SC2016 # $rpm is the container's
           run fedora:latest 'dnf install -y -q createrepo_c >/dev/null' \
             'rpmkeys --import docs/signing-key.asc
-              for rpm in rpms/*.rpm; do rpmkeys --checksig "$rpm" | grep -q "signatures OK"; done
+              for rpm in rpms/*.rpm; do grep -q "signatures OK" < <(rpmkeys --checksig "$rpm"); done
               scripts/package-repos.sh rpm rpms repos/repo-rpm'
           sudo chown -R "$(id -u):$(id -g)" repos
           find repos -type f | sort
@@ -652,7 +652,7 @@ jobs:
 
   upload:
     name: Upload
-    needs: [gate, sign]
+    needs: [gate, sign, attest-build, attest-android] # nothing goes out unattested
     if: ${{ !cancelled() && !failure() && needs.sign.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
