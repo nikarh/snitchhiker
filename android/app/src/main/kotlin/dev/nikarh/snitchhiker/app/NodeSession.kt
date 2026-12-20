@@ -57,7 +57,7 @@ class NodeSession(
                         backoff = BACKOFF_MIN_MS
                         refreshStatus()
                         // Where this phone is woken, for when it isn't connected.
-                        runCatching { Push.tell(this@NodeSession, Push.target(context)) }
+                        val _ = runCatching { Push.tell(this@NodeSession, Push.target(context)) }
                         // Alerts raised while the phone wasn't connected.
                         runCatching {
                             call(Request(list_alerts = ListAlerts(limit = 20, open_only = true))).alerts?.alerts

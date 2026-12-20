@@ -43,7 +43,7 @@ object Push {
             if (target == null) remove(TARGET) else putString(TARGET, Base64.encodeToString(target.encode(), Base64.NO_WRAP))
         }
         val app = context.applicationContext as SnitchhikerApp
-        for (session in app.sessions.value) scope.launch { runCatching { tell(session, target) } }
+        for (session in app.sessions.value) scope.launch { val _ = runCatching { tell(session, target) } }
     }
 
     /** Tells a node where this phone is woken. */
