@@ -1,8 +1,27 @@
 name: Publish
 
-# Builds the binaries once per architecture, then signs and uploads them to the release. Runs when a release is
-# published, and for the `latest` pre-release when the Latest workflow calls it. Run by hand, it publishes a release's
-# tag again.
+# Builds, signs and uploads the release files when a release is published, and for the `latest` pre-release when the
+# Latest workflow calls it: the binaries (snitchhikerd, snitchhiker-ui, snitchhiker-remote, snitchhiker-relay) for
+# x86_64 and aarch64 with their SBOMs (<binary>.spdx.json), their .deb, rpm and Arch Linux packages, the Android app
+# (foss and play), and the relay's container image (ghcr.io/nikarh/snitchhiker-relay, amd64 and arm64: `X.Y.Z`, `X.Y`
+# and `latest` for releases; `main`, `sha-<commit>` and the build's version, e.g. `0.1.1-dev.205-abc1234`, for the
+# `latest` pre-release). Every binary, package, APK and the image get a signed provenance attestation, the binaries and
+# each platform of the image an SBOM attestation. For a release, then the signed apt, pacman and dnf repositories on
+# GitHub Pages (/repo/, beside the docs), with that release's packages.
+#
+# Each job holds one thing at most, so that the tools a build runs (cargo and its build scripts, Gradle, nfpm, syft,
+# the distributions' containers) never meet a credential, and the credentials never meet each other:
+#
+# - gate: the tag's commit must be on main, so that only what went through main's checks is ever signed. The builds
+#   check out the tag and stop if it has moved since.
+# - build, android, image-build, repo-prepare: build and prepare, with a read-only token and no secrets.
+# - attest-build, attest-android, attest-image: GitHub's OIDC token for the attestations, running only actions/attest.
+# - image-push: packages: write, running only skopeo (the runner's) on the image image-build made.
+# - sign-android: the app signing key and no token at all, running only the runner's apksigner (its Android SDK).
+# - sign-rpms (releases): the GPG key and no token, running only the runner's rpmsign and gpg on the rpms.
+# - sign: the GPG key and no token, running only coreutils and gpg (scripts/sign-release.sh).
+# - upload, pages: contents: write, running only gh, and git for the repositories (scripts/docs-publish.sh).
+
 on:
   release:
     types: [published]
@@ -12,7 +31,7 @@ on:
         type: string
         required: true
       version-suffix:
-        description: Appended to the version from Cargo.toml, e.g. -dev.205+abc1234
+        description: Appended to the version from Cargo.toml, e.g. -dev.205+abc1234 (commits up to it, and the commit)
         type: string
         default: ""
   workflow_dispatch:
@@ -30,17 +49,42 @@ env:
   CARGO_INCREMENTAL: 0
 
 jobs:
-  build:
-    name: Build (${{ matrix.arch }})
+  gate:
+    name: Check the tag
     # Only releases are built when published: the Latest workflow creates the `latest` pre-release once and publishes
     # it itself.
     if: >-
       github.repository_owner == 'nikarh'
       && (github.event_name != 'release' || startsWith(github.event.release.tag_name, 'v'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      commit: ${{ steps.commit.outputs.commit }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: The tag's commit is on main
+        id: commit
+        run: |
+          set -euo pipefail
+          git fetch --force origin "refs/tags/$TAG:refs/tags/$TAG" main
+          commit=$(git rev-parse "refs/tags/$TAG^{commit}")
+          if ! git merge-base --is-ancestor "$commit" origin/main; then
+            echo "::error::$TAG ($commit) is not on main: only commits of main are published"
+            exit 1
+          fi
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          echo "Publishing $TAG at $commit"
+
+  # One job per architecture, on the oldest supported Ubuntu: the binaries need at least its glibc (2.35).
+  build:
+    name: Build (${{ matrix.arch }})
+    needs: gate
     strategy:
       matrix:
         include:
-          # The oldest supported Ubuntu: the binaries need at least its glibc (2.35).
           - arch: x86_64
             runner: ubuntu-22.04
           - arch: aarch64
@@ -51,36 +95,53 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ env.TAG }}
+          persist-credentials: false
+      - name: The tag is still at the commit the gate checked
+        env:
+          COMMIT: ${{ needs.gate.outputs.commit }}
+        run: test "$(git rev-parse HEAD)" = "$COMMIT"
       - name: Check the tag matches the version
         if: startsWith(env.TAG, 'v')
         run: test "$TAG" = "v$(sed -n '/^\[workspace.package\]/,/^\[/s/^version *= *"\(.*\)"/\1/p' Cargo.toml)"
       # The eBPF programs are compiled with clang against the libbpf and kernel UAPI headers; the desktop app links
-      # fontconfig and freetype, and its toolkit wants the Wayland and xkbcommon headers.
+      # fontconfig and freetype, and its toolkit wants the Wayland and xkbcommon headers. musl-tools: the static relay.
       - run: >-
           sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends clang libbpf-dev linux-libc-dev
-          libfontconfig-dev libfreetype-dev libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev
+          libfontconfig-dev libfreetype-dev libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev musl-tools
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: ${{ matrix.arch }}
+      - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca # v5.6.0
+        with:
+          install_args: nfpm github:rust-secure-code/cargo-auditable syft
+      # cargo auditable embeds the list of crates in each binary, for `cargo audit bin` and SBOM scanners.
       - name: Build
         env:
           SNITCHHIKER_VERSION_SUFFIX: ${{ inputs.version-suffix }}
         run: |
           set -euo pipefail
-          cargo build --locked --profile dist -p snitchhiker-daemon -p snitchhiker-ui -p snitchhiker-bridge
+          cargo auditable build --locked --profile dist -p snitchhiker-daemon -p snitchhiker-ui -p snitchhiker-bridge
           # The relay on its own: iroh's relay server turns on ring features, which would reach the others in one build.
-          cargo build --locked --profile dist -p snitchhiker-relay
-          bin=target/dist/snitchhikerd
-          "$bin" --version
+          cargo auditable build --locked --profile dist -p snitchhiker-relay
+          target/dist/snitchhikerd --version
           mkdir -p out
-          cp "$bin" "out/snitchhikerd-${{ matrix.arch }}-linux-gnu"
-          cp target/dist/snitchhiker-ui "out/snitchhiker-ui-${{ matrix.arch }}-linux-gnu"
-          cp target/dist/snitchhiker-remote "out/snitchhiker-remote-${{ matrix.arch }}-linux-gnu"
-          cp target/dist/snitchhiker-relay "out/snitchhiker-relay-${{ matrix.arch }}-linux-gnu"
-      - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca # v5.6.0
-        with:
-          install_args: nfpm
+          for bin in snitchhikerd snitchhiker-ui snitchhiker-remote snitchhiker-relay; do
+            grep -q ' \.dep-v0 ' < <(readelf -SW "target/dist/$bin") || { echo "::error::$bin has no list of crates"; exit 1; }
+            cp "target/dist/$bin" "out/$bin-${{ matrix.arch }}-linux-gnu"
+          done
+      # The SBOM of each binary (its crates, from the list cargo auditable embedded), next to it.
+      - name: SBOMs
+        env:
+          SYFT_CHECK_FOR_APP_UPDATE: "false"
+        run: |
+          set -euo pipefail
+          for bin in snitchhikerd snitchhiker-ui snitchhiker-remote snitchhiker-relay; do
+            file="out/$bin-${{ matrix.arch }}-linux-gnu"
+            syft scan -q "file:$file" --source-name "$bin" -o "spdx-json=$file.spdx.json"
+            # Its crates, its own among them.
+            jq -e 'any(.packages[]; .name | startswith("snitchhiker-"))' "$file.spdx.json" > /dev/null
+          done
       - name: Packages
         env:
           SNITCHHIKER_RELAY: target/dist/snitchhiker-relay
@@ -88,7 +149,7 @@ jobs:
         run: scripts/package.sh ${{ matrix.arch }} target/dist/snitchhikerd out target/dist/snitchhiker-ui
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: dist-${{ matrix.arch }}
+          name: dist-linux-${{ matrix.arch }}
           path: out/*
           if-no-files-found: error
           retention-days: 3
@@ -99,12 +160,22 @@ jobs:
           TARGET: ${{ matrix.arch }}-unknown-linux-musl
         run: |
           set -euo pipefail
-          sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends musl-tools
           rustup target add "$TARGET"
           export "CC_${TARGET//-/_}=musl-gcc"
-          cargo build --locked --profile dist --target "$TARGET" -p snitchhiker-relay
+          cargo auditable build --locked --profile dist --target "$TARGET" -p snitchhiker-relay
+          grep -q ' \.dep-v0 ' < <(readelf -SW "target/$TARGET/dist/snitchhiker-relay")
           mkdir -p relay
           cp "target/$TARGET/dist/snitchhiker-relay" relay/
+      # On this architecture's runner: it runs read-only with every capability dropped and reports healthy, and
+      # scanners see the crates in its binary.
+      - name: Check the relay image
+        env:
+          SYFT_CHECK_FOR_APP_UPDATE: "false"
+        run: |
+          set -euo pipefail
+          scripts/relay-image.sh relay/snitchhiker-relay snitchhiker-relay:check
+          syft scan -q docker:snitchhiker-relay:check -o json \
+            | jq -e 'any(.artifacts[]; .name == "snitchhiker-relay" and .type == "rust-crate")' > /dev/null
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: relay-static-${{ matrix.arch }}
@@ -112,99 +183,233 @@ jobs:
           if-no-files-found: error
           retention-days: 3
 
-  relay-image:
-    name: Relay image (${{ matrix.arch }})
+  # Signed with GitHub's Sigstore identity of this workflow: `gh attestation verify` checks a file was built here.
+  # The provenance of the binaries and the packages, and each binary's SBOM.
+  attest-build:
+    name: Attest the build (${{ matrix.arch }})
     needs: build
     strategy:
       matrix:
-        include:
-          - arch: x86_64
-            platform: amd64
-            runner: ubuntu-24.04
-          - arch: aarch64
-            platform: arm64
-            runner: ubuntu-24.04-arm
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 15
+        arch: [x86_64, aarch64]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     permissions:
       contents: read
-      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist-linux-${{ matrix.arch }}
+          path: out
+      - name: Attest the provenance of the binaries and the packages
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: |
+            out/*-linux-gnu
+            out/*.deb
+            out/*.rpm
+            out/*.pkg.tar.zst
+      - name: Attest the SBOM of snitchhikerd-${{ matrix.arch }}-linux-gnu
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: out/snitchhikerd-${{ matrix.arch }}-linux-gnu
+          sbom-path: out/snitchhikerd-${{ matrix.arch }}-linux-gnu.spdx.json
+      - name: Attest the SBOM of snitchhiker-ui-${{ matrix.arch }}-linux-gnu
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: out/snitchhiker-ui-${{ matrix.arch }}-linux-gnu
+          sbom-path: out/snitchhiker-ui-${{ matrix.arch }}-linux-gnu.spdx.json
+      - name: Attest the SBOM of snitchhiker-remote-${{ matrix.arch }}-linux-gnu
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: out/snitchhiker-remote-${{ matrix.arch }}-linux-gnu
+          sbom-path: out/snitchhiker-remote-${{ matrix.arch }}-linux-gnu.spdx.json
+      - name: Attest the SBOM of snitchhiker-relay-${{ matrix.arch }}-linux-gnu
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: out/snitchhiker-relay-${{ matrix.arch }}-linux-gnu
+          sbom-path: out/snitchhiker-relay-${{ matrix.arch }}-linux-gnu.spdx.json
+
+  # The relay image of both platforms as an OCI archive, from the static binaries the builds checked, with an SBOM of
+  # each platform. Its Containerfile only copies files, so nothing of arm64 runs here.
+  image-build:
+    name: Relay image
+    needs: [gate, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+    env:
+      IMAGE: ghcr.io/nikarh/snitchhiker-relay
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ env.TAG }}
+          persist-credentials: false
+      - name: The tag is still at the commit the gate checked
+        env:
+          COMMIT: ${{ needs.gate.outputs.commit }}
+        run: test "$(git rev-parse HEAD)" = "$COMMIT"
+      - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca # v5.6.0
+        with:
+          install_args: syft
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: relay-static-${{ matrix.arch }}
+          pattern: relay-static-*
           path: relay
-      # Built, then checked to run read-only with every capability dropped and report healthy, before it is pushed.
-      - name: Build, check and push
+      - name: Build the image (amd64 and arm64)
+        id: build
         env:
-          IMAGE: ghcr.io/${{ github.repository_owner }}/snitchhiker-relay
+          COMMIT: ${{ needs.gate.outputs.commit }}
+          VERSION_SUFFIX: ${{ inputs.version-suffix }}
+          SYFT_CHECK_FOR_APP_UPDATE: "false"
+        run: |
+          set -euo pipefail
+          scripts/relay-image.sh context "$RUNNER_TEMP/context" \
+            relay/relay-static-x86_64/snitchhiker-relay relay/relay-static-aarch64/snitchhiker-relay
+          mkdir -p "$RUNNER_TEMP/image"
+          cd "$RUNNER_TEMP/image"
+          version="$(sed -n '/^\[workspace.package\]/,/^\[/s/^version *= *"\(.*\)"/\1/p' "$GITHUB_WORKSPACE/Cargo.toml")"
+          if [[ $TAG == latest ]]; then
+            version+=$VERSION_SUFFIX
+            tags=(main "sha-${COMMIT::7}")
+            # The build's version too, with - for + (which tags can't have): 0.1.1-dev.205-abc1234. Not when run by
+            # hand without a suffix, which would be a release's version.
+            [[ -z $VERSION_SUFFIX ]] || tags+=("${version//+/-}")
+          else
+            version=${TAG#v}
+            tags=("$version" "${version%.*}" latest)
+          fi
+          printf '%s\n' "${tags[@]}" > tags
+          docker buildx create --use --driver docker-container > /dev/null
+          # With BuildKit's attestations of each platform: an SBOM (its Syft scan of the image, which reads the crates
+          # in the binary) and SLSA provenance. Its max mode records the build's arguments and the Containerfile: the
+          # labels below, nothing secret. They show as unknown/unknown platforms in the index.
+          docker buildx build --sbom=true --provenance=mode=max --platform linux/amd64,linux/arm64 \
+            --label "org.opencontainers.image.version=$version" --label "org.opencontainers.image.revision=$COMMIT" \
+            --file "$RUNNER_TEMP/context/Containerfile" --output "type=oci,dest=snitchhiker-relay.tar" "$RUNNER_TEMP/context"
+          # The index of both platforms: what is pushed, under the same digest (image-push checks it).
+          digest=$(tar -xOf snitchhiker-relay.tar index.json | jq -r '.manifests[0].digest')
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "$digest" > snitchhiker-relay.digest
+          # The SBOM of each platform's image, for the signed attestations (attest-image).
+          for platform in amd64 arm64; do
+            skopeo copy -q --override-os linux --override-arch $platform oci-archive:snitchhiker-relay.tar \
+              "docker-archive:$RUNNER_TEMP/$platform.tar"
+            syft scan -q "docker-archive:$RUNNER_TEMP/$platform.tar" \
+              --source-name "$IMAGE" --source-version "${tags[0]}-$platform" -o "spdx-json=sbom-$platform.spdx.json"
+            jq -e 'any(.packages[]; .name == "snitchhiker-relay")' "sbom-$platform.spdx.json" > /dev/null
+            rm "$RUNNER_TEMP/$platform.tar"
+          done
+          ls -l
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: oci-image
+          path: ${{ runner.temp }}/image
+          if-no-files-found: error
+          retention-days: 1
+
+  # Pushes the OCI archive as it is (same digest, BuildKit's attestations included), under each tag.
+  image-push:
+    name: Push the relay image
+    needs: image-build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ghcr.io/nikarh/snitchhiker-relay
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: oci-image
+          path: image
+      - name: Push
+        env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          chmod +x relay/snitchhiker-relay
-          # Per architecture, under the version's tag (main for builds of main): replaced by the next build of it.
-          if [[ $TAG == v* ]]; then base=${TAG#v}; else base=main; fi
-          image="$IMAGE:$base-${{ matrix.platform }}"
-          scripts/relay-image.sh relay/snitchhiker-relay "$image"
-          docker login ghcr.io -u "${{ github.actor }}" --password-stdin <<< "$GH_TOKEN"
-          docker push --quiet "$image"
+          export REGISTRY_AUTH_FILE="$RUNNER_TEMP/auth.json"
+          skopeo login -u "$GITHUB_ACTOR" --password-stdin ghcr.io <<<"$GH_TOKEN"
+          mapfile -t tags < image/tags
+          digest=$(cat image/snitchhiker-relay.digest)
+          for tag in "${tags[@]}"; do
+            skopeo copy -q --all --preserve-digests oci-archive:image/snitchhiker-relay.tar "docker://$IMAGE:$tag"
+            pushed=$(skopeo inspect --raw "docker://$IMAGE:$tag" | sha256sum | cut -d' ' -f1)
+            if [[ "sha256:$pushed" != "$digest" ]]; then
+              echo "::error::$IMAGE:$tag is sha256:$pushed, not the built $digest"
+              exit 1
+            fi
+          done
+          echo "Pushed \`$IMAGE\`: ${tags[*]}, digest \`$digest\`" >> "$GITHUB_STEP_SUMMARY"
 
-  relay-manifest:
-    name: Relay image
-    needs: relay-image
+  # Signed with GitHub's Sigstore identity of this workflow: `gh attestation verify` checks the image was built here.
+  # Provenance of the image (the index of both platforms) and the SBOM of each platform, also pushed to the registry.
+  attest-image:
+    name: Attest the relay image
+    needs: [image-build, image-push]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
       contents: read
       packages: write
+      id-token: write
+      attestations: write
+    env:
+      IMAGE: ghcr.io/nikarh/snitchhiker-relay
     steps:
-      # The version, for the tag of builds of main.
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          ref: ${{ env.TAG }}
-          sparse-checkout: Cargo.toml
-          sparse-checkout-cone-mode: false
-      # One image for both architectures, under the release's tags (X.Y.Z, X.Y, latest), or main's (main,
-      # sha-<commit>, and its version with - for +, which tags can't have: 0.1.1-dev.205-abc1234).
-      - name: Tag
+          name: oci-image
+          path: image
+      # actions/attest pushes the attestations with docker's credentials.
+      - name: Log in to the registry
         env:
-          IMAGE: ghcr.io/${{ github.repository_owner }}/snitchhiker-relay
           GH_TOKEN: ${{ github.token }}
-          VERSION_SUFFIX: ${{ inputs.version-suffix }}
-        run: |
-          set -euo pipefail
-          docker login ghcr.io -u "${{ github.actor }}" --password-stdin <<< "$GH_TOKEN"
-          if [[ $TAG == v* ]]; then
-            base=${TAG#v}
-            tags=("$base" "${base%.*}" latest)
-          else
-            base=main
-            tags=(main "sha-${GITHUB_SHA::7}")
-            if [[ -n $VERSION_SUFFIX ]]; then
-              version="$(sed -n '/^\[workspace.package\]/,/^\[/s/^version *= *"\(.*\)"/\1/p' Cargo.toml)$VERSION_SUFFIX"
-              tags+=("${version//+/-}")
-            fi
-          fi
-          for tag in "${tags[@]}"; do
-            docker buildx imagetools create --tag "$IMAGE:$tag" "$IMAGE:$base-amd64" "$IMAGE:$base-arm64"
-          done
+        run: docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin <<<"$GH_TOKEN"
+      - name: Attest the provenance of the image
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ needs.image-build.outputs.digest }}
+          push-to-registry: true
+          # Storage records are for repositories of organizations only.
+          create-storage-record: false
+      - name: Attest the SBOM of the image (amd64)
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ needs.image-build.outputs.digest }}
+          sbom-path: image/sbom-amd64.spdx.json
+          push-to-registry: true
+          create-storage-record: false
+      - name: Attest the SBOM of the image (arm64)
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ needs.image-build.outputs.digest }}
+          sbom-path: image/sbom-arm64.spdx.json
+          push-to-registry: true
+          create-storage-record: false
 
+  # Both flavours, unsigned: `foss` (UnifiedPush, for F-Droid and direct installs) and `play` (FCM, with the Firebase
+  # project in the FCM_* repository variables when there is one). sign-android signs them.
   android:
     name: Build (Android)
-    if: >-
-      github.repository_owner == 'nikarh'
-      && (github.event_name != 'release' || startsWith(github.event.release.tag_name, 'v'))
+    needs: gate
     runs-on: ubuntu-24.04
     timeout-minutes: 60
-    # The app signing key.
-    environment: release
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ env.TAG }}
+          persist-credentials: false
+      - name: The tag is still at the commit the gate checked
+        env:
+          COMMIT: ${{ needs.gate.outputs.commit }}
+        run: test "$(git rev-parse HEAD)" = "$COMMIT"
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
@@ -213,27 +418,73 @@ jobs:
         with:
           install_args: java gradle http:android-cmdline-tools cargo:cargo-ndk
       - run: mise run android:sdk
-      # Both flavours, signed with the release key: `foss` (UnifiedPush, for F-Droid and direct installs) and `play`
-      # (FCM, with the Firebase project in the FCM_* variables when there is one).
       - name: Build
         env:
           SNITCHHIKER_VERSION_SUFFIX: ${{ inputs.version-suffix }}
-          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
-          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           FCM_PROJECT_ID: ${{ vars.FCM_PROJECT_ID }}
           FCM_APP_ID: ${{ vars.FCM_APP_ID }}
           FCM_API_KEY: ${{ vars.FCM_API_KEY }}
           FCM_SENDER_ID: ${{ vars.FCM_SENDER_ID }}
         run: |
           set -euo pipefail
-          keystore=$(mktemp)
-          base64 -d <<< "$ANDROID_KEYSTORE_BASE64" > "$keystore"
-          export ANDROID_KEYSTORE=$keystore ANDROID_KEY_ALIAS=snitchhiker ANDROID_KEY_PASSWORD=$ANDROID_KEYSTORE_PASSWORD
           mise run android:build
-          rm -f "$keystore"
           mkdir -p out
-          cp android/app/build/outputs/apk/foss/release/app-foss-release.apk out/snitchhiker-android-foss.apk
-          cp android/app/build/outputs/apk/play/release/app-play-release.apk out/snitchhiker-android-play.apk
+          for flavour in foss play; do
+            cp "android/app/build/outputs/apk/$flavour/release/app-$flavour-release-unsigned.apk" \
+              "out/snitchhiker-android-$flavour-unsigned.apk"
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: android-unsigned
+          path: out/*
+          if-no-files-found: error
+          retention-days: 1
+
+  # The app signing key, and nothing else: no token, no checkout, no tool but the runner's own Android SDK
+  # (apksigner and zipalign of its build-tools, run with the runner's JDK) on the two APKs handed over.
+  sign-android:
+    name: Sign the Android app
+    needs: android
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: release
+    permissions: {}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: android-unsigned
+          path: unsigned
+      - name: Sign
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          # As in site/src/content/docs/install/android.md.
+          CERT_SHA256: 9040f3d607a9c6a7776d2d5c85dcbaef51384378773e233e343b06b85f804e4e
+        run: |
+          set -euo pipefail
+          tools=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -name '3[5-9].*' | sort -V | tail -1)
+          [[ -x $tools/apksigner && -x $tools/zipalign ]]
+          echo "build-tools $(basename "$tools")"
+          keystore="$RUNNER_TEMP/release.keystore"
+          base64 -d <<<"$ANDROID_KEYSTORE_BASE64" > "$keystore"
+          mkdir out
+          for flavour in foss play; do
+            in="unsigned/snitchhiker-android-$flavour-unsigned.apk"
+            apk="out/snitchhiker-android-$flavour.apk"
+            # 16 KB pages for the Rust core's uncompressed libraries, as the Android Gradle plugin aligned them.
+            "$tools/zipalign" -c -P 16 4 "$in"
+            # The APK Signature Scheme v2, as the Android Gradle plugin signs for minSdk 29.
+            "$tools/apksigner" sign --ks "$keystore" --ks-key-alias snitchhiker \
+              --ks-pass env:ANDROID_KEYSTORE_PASSWORD --key-pass env:ANDROID_KEYSTORE_PASSWORD \
+              --v1-signing-enabled false --v2-signing-enabled true --v3-signing-enabled false --v4-signing-enabled false \
+              --out "$apk" "$in"
+            "$tools/zipalign" -c -P 16 4 "$apk"
+            # Signed by the key the install guide names (its certificate's SHA-256 digest).
+            certs=$("$tools/apksigner" verify --print-certs "$apk" 2>/dev/null)
+            grep -E 'certificate (DN|SHA-256 digest):' <<<"$certs"
+            grep -q "certificate SHA-256 digest: $CERT_SHA256\$" <<<"$certs"
+          done
+          rm -f "$keystore"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dist-android
@@ -241,90 +492,227 @@ jobs:
           if-no-files-found: error
           retention-days: 3
 
-  upload:
-    name: Sign and upload
-    needs: [build, android]
+  # The provenance of the signed APKs.
+  attest-android:
+    name: Attest the Android app
+    needs: sign-android
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist-android
+          path: out
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: out/*.apk
+
+  # Releases: the rpms of the dnf repository carry a signature of their own, made here, before the repository's
+  # metadata (repo-prepare) records their checksums. The GPG key and no token; only the runner's rpmsign and gpg run.
+  sign-rpms:
+    name: Sign the rpms
+    needs: build
+    if: startsWith(inputs.tag || github.event.release.tag_name, 'v')
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     environment: release
+    permissions: {}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: dist-linux-*
+          merge-multiple: true
+          path: dist
+      - name: Sign
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          gpg --batch --import <<<"$GPG_PRIVATE_KEY"
+          key=$(gpg --list-secret-keys --with-colons | awk -F: '/^fpr/ { print $10; exit }')
+          mkdir rpms
+          # The gpg rpmsign runs reads the passphrase from a file only this job has (rpmsign gives it no input).
+          passphrase="$RUNNER_TEMP/passphrase"
+          (umask 077 && printf '%s' "$GPG_PASSPHRASE" > "$passphrase")
+          for rpm in dist/*.rpm; do
+            name=$(basename "$rpm")
+            [[ $name =~ ^snitchhiker(-[a-z]+)?-(x86_64|aarch64)\.rpm$ ]]
+            cp "$rpm" "rpms/$name"
+            rpmsign --define "__gpg $(command -v gpg)" --define "_gpg_name $key" \
+              --define "_gpg_sign_cmd_extra_args --batch --pinentry-mode loopback --passphrase-file $passphrase" \
+              --addsign "rpms/$name" > /dev/null
+            echo "signed $name"
+          done
+          rm "$passphrase"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rpms-signed
+          path: rpms
+          if-no-files-found: error
+          retention-days: 1
+
+  # Releases: the apt, pacman and dnf repositories, unsigned, each made with its distribution's own tools in its
+  # container (scripts/package-repos.sh), with the list of what sign signs. They hold the release's packages only.
+  repo-prepare:
+    name: Package repositories (prepare)
+    needs: [gate, build, sign-rpms]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.TAG }}
+          persist-credentials: false
+      - name: The tag is still at the commit the gate checked
+        env:
+          COMMIT: ${{ needs.gate.outputs.commit }}
+        run: test "$(git rev-parse HEAD)" = "$COMMIT"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: dist-linux-*
+          merge-multiple: true
+          path: packages
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: rpms-signed
+          path: rpms
+      - name: Repositories
+        run: |
+          set -euo pipefail
+          run() {
+            docker run --rm -v "$PWD:/w" -w /w "$1" bash -euo pipefail -c "$2; $3"
+          }
+          run archlinux:latest true \
+            'scripts/package-repos.sh arch packages repos/repo-arch'
+          run debian:stable 'apt-get update -qq && apt-get install -y -qq apt-utils >/dev/null' \
+            'scripts/package-repos.sh apt packages repos/repo-apt'
+          # The rpms' signatures checked with the published key before their checksums go into the metadata.
+          # shellcheck disable=SC2016 # $rpm is the container's
+          run fedora:latest 'dnf install -y -q createrepo_c >/dev/null' \
+            'rpmkeys --import docs/signing-key.asc
+              for rpm in rpms/*.rpm; do rpmkeys --checksig "$rpm" | grep -q "signatures OK"; done
+              scripts/package-repos.sh rpm rpms repos/repo-rpm'
+          sudo chown -R "$(id -u):$(id -g)" repos
+          find repos -type f | sort
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: repos
+          path: repos
+          if-no-files-found: error
+          retention-days: 1
+
+  # The checksums of the release files and their signature, and for a release the repositories' signatures.
+  sign:
+    name: Sign
+    needs: [gate, build, sign-android, repo-prepare]
+    # repo-prepare runs for releases only.
+    if: ${{ !cancelled() && !failure() && needs.gate.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: release
+    permissions: {}
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: dist-*
           merge-multiple: true
           path: release
-      - name: Import the signing key
-        uses: crazy-max/ghaction-import-gpg@a5df6135843fedd691afbe38f541d68ee155b7fb # v7.1.0
+      - if: needs.repo-prepare.result == 'success'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          gpg_private_key: ${{ secrets.GPG_PRIVATE_KEY }}
-          passphrase: ${{ secrets.GPG_PASSPHRASE }}
-      - name: Checksums and signature
-        working-directory: release
-        run: |
-          sha256sum -- * > SHA256SUMS
-          gpg --batch --yes --armor --detach-sign --output SHA256SUMS.asc SHA256SUMS
-          cat SHA256SUMS
-      - name: Generate GitHub token
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
-        id: generate-token
-        with:
-          client-id: ${{ secrets.APP_CLIENT_ID }}
-          private-key: ${{ secrets.APP_PRIVATE_KEY }}
-      - name: Upload to the release
+          name: repos
+          path: repos
+      # The script from the commit being published, fetched without a token (the repository is public).
+      - name: Get the signing script
         env:
-          GH_TOKEN: ${{ steps.generate-token.outputs.token }}
-          GH_REPO: ${{ github.repository }}
+          COMMIT: ${{ needs.gate.outputs.commit }}
+        run: >-
+          curl -fsSL -o "$RUNNER_TEMP/sign-release.sh"
+          "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$COMMIT/scripts/sign-release.sh"
+      - name: Sign
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
         run: |
           set -euo pipefail
+          mkdir -p repos
+          gpg --batch --import <<<"$GPG_PRIVATE_KEY"
+          bash "$RUNNER_TEMP/sign-release.sh" release repos signatures
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: signatures
+          path: signatures
+          if-no-files-found: error
+          retention-days: 1
+
+  upload:
+    name: Upload
+    needs: [gate, sign]
+    if: ${{ !cancelled() && !failure() && needs.sign.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: dist-*
+          merge-multiple: true
+          path: release
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: signatures
+          path: signatures
+      - name: Upload to the release
+        run: |
+          set -euo pipefail
+          cp signatures/SHA256SUMS signatures/SHA256SUMS.asc release/
           gh release upload "$TAG" release/* --clobber
           # Files a newer build no longer has (on `latest`, which is uploaded to again and again).
           gh release view "$TAG" --json assets --jq '.assets[].name' | while IFS= read -r name; do
             [[ -e release/$name ]] || gh release delete-asset "$TAG" "$name" --yes
           done
 
-  repositories:
-    # The signed package repositories (apt, pacman, dnf) on GitHub Pages, beside the docs: a release's packages, built
-    # into each repository with its own distribution's tools, in that distribution's container. Releases only: the
-    # repositories hold the newest release, not builds of main.
+  # Releases: the signed repositories to GitHub Pages under /repo/, beside the docs (scripts/docs-publish.sh, git).
+  pages:
     name: Package repositories
-    needs: upload
-    if: startsWith(inputs.tag || github.event.release.tag_name, 'v')
+    needs: [gate, repo-prepare, sign, upload]
+    if: ${{ !cancelled() && !failure() && needs.repo-prepare.result == 'success' && needs.upload.result == 'success' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    environment: release
+    timeout-minutes: 10
     permissions:
       # Pushes to the gh-pages branch.
       contents: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.gate.outputs.commit }}
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: dist-*
-          merge-multiple: true
-          path: packages
-      - name: Repositories
-        env:
-          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
-          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+          name: repos
+          path: ${{ runner.temp }}/repos
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: signatures
+          path: ${{ runner.temp }}/signatures
+      - name: The repositories with their signatures
         run: |
           set -euo pipefail
-          # The key, for each container's GnuPG: imported there, the passphrase given to every gpg the tools run.
-          # shellcheck disable=SC2016 # expanded in the container
-          gpg_setup='mkdir -m 700 -p ~/.gnupg
-            printf "%s" "$GPG_PASSPHRASE" > ~/.gnupg/passphrase
-            printf "pinentry-mode loopback\npassphrase-file %s\nbatch\n" ~/.gnupg/passphrase > ~/.gnupg/gpg.conf
-            printf "%s" "$GPG_PRIVATE_KEY" | gpg --import 2>/dev/null
-            export SNITCHHIKER_REPO_KEY=$(gpg --list-secret-keys --with-colons | awk -F: "/^fpr/ {print \$10; exit}")'
-          run() {
-            docker run --rm -v "$PWD:/w" -w /w -e GPG_PRIVATE_KEY -e GPG_PASSPHRASE "$1" bash -c "$2; $gpg_setup; $3"
-          }
-          run archlinux:latest 'pacman -Sy --noconfirm --needed gnupg >/dev/null' \
-            'scripts/package-repos.sh arch packages repo'
-          run debian:stable 'apt-get update -qq && apt-get install -y -qq apt-utils gnupg >/dev/null' \
-            'scripts/package-repos.sh apt packages repo'
-          run fedora:latest 'dnf install -y -q createrepo_c rpm-sign gnupg2 >/dev/null' \
-            'scripts/package-repos.sh rpm packages repo'
-          sudo chown -R "$(id -u)" repo
-          cp docs/signing-key.asc repo/snitchhiker.asc
-          printf '<!doctype html><meta charset="utf-8"><title>Snitchhiker packages</title><p>Package repositories of Snitchhiker: see <a href="../install/linux/">the install guide</a>.\n' > repo/index.html
-      - run: scripts/docs-publish.sh repo repo
+          repo="$RUNNER_TEMP/repo"
+          mkdir "$repo"
+          for format in arch apt rpm; do
+            cp -R "$RUNNER_TEMP/repos/repo-$format/$format" "$repo/"
+            cp -R "$RUNNER_TEMP/signatures/repo-$format/$format" "$repo/"
+          done
+          cp docs/signing-key.asc "$repo/snitchhiker.asc"
+          printf '<!doctype html><meta charset="utf-8"><title>Snitchhiker packages</title><p>Package repositories of Snitchhiker: see <a href="../install/linux/">the install guide</a>.\n' > "$repo/index.html"
+          find "$repo" -type f | sort
+      - run: scripts/docs-publish.sh repo "$RUNNER_TEMP/repo"

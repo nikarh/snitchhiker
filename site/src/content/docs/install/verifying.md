@@ -17,6 +17,16 @@ sha256sum --check --ignore-missing SHA256SUMS
 
 `gpg --verify` must report a good signature by the key with the fingerprint above; `sha256sum` then checks the files you downloaded into the same directory.
 
+Each file also has a signed attestation of where it was built (GitHub's Sigstore identity of the Publish workflow of this repository), and each binary one of its SBOM, the crates it is built from. With the [GitHub CLI](https://cli.github.com/):
+
+```bash
+gh attestation verify snitchhikerd-x86_64-linux-gnu -R nikarh/snitchhiker
+gh attestation verify snitchhikerd-x86_64-linux-gnu -R nikarh/snitchhiker --predicate-type https://spdx.dev/Document/v2.3
+gh attestation verify oci://ghcr.io/nikarh/snitchhiker-relay:latest -R nikarh/snitchhiker
+```
+
+The binaries carry the list of their crates too ([cargo-auditable](https://github.com/rust-secure-code/cargo-auditable)), so `cargo audit bin` and other scanners read it from the binary itself.
+
 ## Release files
 
 Asset names never change, so `https://github.com/nikarh/snitchhiker/releases/latest/download/<name>` always points at the newest file:
@@ -32,6 +42,7 @@ Asset names never change, so `https://github.com/nikarh/snitchhiker/releases/lat
 | `snitchhiker-remote_{amd64,arm64}.deb`, `snitchhiker-remote-{x86_64,aarch64}.pkg.tar.zst`, `snitchhiker-remote-{x86_64,aarch64}.rpm`, `snitchhiker-remote-{x86_64,aarch64}-linux-gnu` | [Remote access](/guides/remote/#turning-it-on): for nodes that devices reach, and beside the desktop app to reach other nodes |
 | `snitchhiker-relay_{amd64,arm64}.deb`, `snitchhiker-relay-{x86_64,aarch64}.pkg.tar.zst`, `snitchhiker-relay-{x86_64,aarch64}.rpm`, `snitchhiker-relay-{x86_64,aarch64}-linux-gnu` | [The relay](/install/relay/) |
 | `snitchhiker-android-foss.apk`, `snitchhiker-android-play.apk` | [The Android app](/install/android/) |
+| `<binary>.spdx.json` | The SBOM (SPDX) of each of the binaries above: the crates it is built from |
 | `SHA256SUMS`, `SHA256SUMS.asc` | Checksums of all of the above and their detached GPG signature |
 
 Builds of `main` are published as the `latest` pre-release, with the same files. Their version ends in `-dev.<number of commits>+<commit>`, so a later build has a higher number.

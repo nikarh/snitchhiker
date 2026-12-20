@@ -6,8 +6,13 @@
 "aqua:bufbuild/buf" = "1.75.0"
 node = "26.13.1"
 git-cliff = "2.14.2"
-cargo-deny = "0.20.2"
+cargo-deny = "0.22.3"
 nfpm = "2.49.0"
+# Embeds the list of crates in the release binaries, for `cargo audit bin` and SBOM scanners. Its release binary:
+# `cargo:` would compile it wherever it is missing.
+"github:rust-secure-code/cargo-auditable" = "0.7.8"
+# The SBOMs (SPDX) of the release binaries and the relay image.
+syft = "1.57.2"
 # The Android app (android/): the JDK, Gradle, the SDK's command-line tools and cargo-ndk for the Rust core.
 java = "temurin-21.0.12+8.0.LTS"
 gradle = "9.8.1"
