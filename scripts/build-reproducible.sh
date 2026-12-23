@@ -11,7 +11,9 @@
 # SNITCHHIKER_BINS lists the binaries to build, separated by spaces (all four by default). SNITCHHIKER_VERSION_SUFFIX is
 # added to the version of snitchhikerd and snitchhiker-remote, as in every build.
 #
-# Needs Docker with BuildKit. Run it in CI or in a VM of e2e/, not on a development machine.
+# Builds in a microVM with vk (https://github.com/virtkit-dev/virtkit) if vk is installed, and otherwise in a container
+# with Docker, which needs BuildKit. SNITCHHIKER_BUILDER=docker forces Docker. Use Docker only in CI or in a VM of e2e/,
+# not on a development machine: vk needs no privileges there, only access to /dev/kvm.
 set -euo pipefail
 
 verify=
@@ -40,7 +42,11 @@ done
 
 commit=$(git rev-parse HEAD)
 [[ -z $(git status --porcelain) ]] || echo "note: changes that aren't committed are not built" >&2
-image=$(git archive "${commit}" build/Dockerfile rust-toolchain.toml | docker build -q -f build/Dockerfile -)
+builder=${SNITCHHIKER_BUILDER:-$(command -v vk >/dev/null && echo vk || echo docker)}
+[[ ${builder} == vk || ${builder} == docker ]] || { echo "unknown builder ${builder}: use vk or docker" >&2 && exit 2; }
+if [[ ${builder} == docker ]]; then
+  image=$(git archive "${commit}" build/Dockerfile rust-toolchain.toml | docker build -q -f build/Dockerfile -)
+fi
 
 # Runs in the image, in the sources: builds each of the packages given.
 # shellcheck disable=SC2016
@@ -68,6 +74,14 @@ build() {
   local sources=$1 path=$2
   mkdir -p "${sources}"
   git archive "${commit}" | tar -x -C "${sources}"
+  if [[ ${builder} == vk ]]; then
+    vk run -q --file "${sources}/build/Dockerfile" --context "${sources}" --net \
+      --cpus "${SNITCHHIKER_BUILD_CPUS:-host}" --mem "${SNITCHHIKER_BUILD_MEMORY:-8G}" \
+      --env HOME=/tmp --env SOURCE_DATE_EPOCH=0 \
+      --env SNITCHHIKER_VERSION_SUFFIX="${SNITCHHIKER_VERSION_SUFFIX:-}" \
+      -v "${sources}:${path}" -- bash -c "cd ${path} || exit"$'\n'"${inside}" build "${packages[@]}"
+    return
+  fi
   docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp -e SOURCE_DATE_EPOCH=0 \
     -e SNITCHHIKER_VERSION_SUFFIX="${SNITCHHIKER_VERSION_SUFFIX:-}" \
     -v "${sources}:${path}" -w "${path}" "${image}" bash -c "${inside}" build "${packages[@]}"
