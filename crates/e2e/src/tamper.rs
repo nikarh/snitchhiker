@@ -100,7 +100,10 @@ pub fn disguised_clients_are_refused() -> Result<(), String> {
     daemon.stop()?;
     check(genuine_ok, "the genuine client didn't get in", &genuine)?;
     check(
-        !link_ok && link.contains("Operation not permitted"),
+        // When the kernel refuses the link (EPERM), GNU ln prints "Operation not permitted", and uutils ln, which
+        // recent Ubuntu releases use, prints "Permission denied".
+        !link_ok
+            && (link.contains("Operation not permitted") || link.contains("Permission denied")),
         "mallory hard-linked the setgid client",
         &link,
     )?;
