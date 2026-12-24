@@ -23,6 +23,8 @@ no_focus [app_id="snitchhiker-prompt"]
 
 The prompts of every node wait in it one after another (*1 of 3*). *Later* (or closing it) puts it away until a new prompt comes; **Prompts** in the app's sidebar, which counts the prompts waiting, opens it again, as do the tray icon, the sign above the app's pages and a prompt's notification (*Allow once*, *Deny*, or a click to open it).
 
+Closing the app's window leaves the app running in the tray, and prompts still open the prompt window. To open the app's window again, use the tray icon's menu or start the app again. *Quit* in that menu ends the app: if no other client can answer, the prompts already waiting time out, and `no_client` decides the new connections that would have opened a prompt. Without a tray, closing the last window ends the app.
+
 A prompt shows who connects where and how long is left to answer, and the rule to leave as four fields, each a menu of its choices from narrowest to broadest, the narrowest chosen:
 
 | Field | Choices |
