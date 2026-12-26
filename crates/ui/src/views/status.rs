@@ -21,9 +21,16 @@ impl Status {
 
 fn row(name: &str, value: String, muted: gpui::Hsla) -> impl IntoElement {
     h_flex()
+        .items_start()
         .gap_4()
-        .child(div().w_48().text_color(muted).child(name.to_owned()))
-        .child(div().child(value))
+        .child(
+            div()
+                .flex_none()
+                .w_48()
+                .text_color(muted)
+                .child(name.to_owned()),
+        )
+        .child(div().flex_1().min_w_0().child(value))
 }
 
 impl Render for Status {
@@ -72,6 +79,15 @@ impl Render for Status {
                     muted,
                 ))
                 .child(row("Clients", status.clients.to_string(), muted));
+            if status.exec_unseen {
+                page = page.child(row(
+                    "Warning",
+                    "programs aren't seen being executed (the daemon's log says why): one that connects and at once \
+                     becomes another may pass for it"
+                        .to_owned(),
+                    muted,
+                ));
+            }
         }
         if let Some(error) = &model.error {
             page = page.child(row("Last error", error.clone(), muted));

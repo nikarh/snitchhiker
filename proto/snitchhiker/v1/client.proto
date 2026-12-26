@@ -226,6 +226,9 @@ message Status {
   uint32 open_alerts = 10;
   // The oldest event the node keeps (0: none): clients forget what they cached of older ones.
   int64 oldest_seq = 11;
+  // The kernel doesn't let the daemon see programs being executed (its log says why): one that connects and at once
+  // becomes another may pass for it.
+  bool exec_unseen = 12;
 }
 
 enum Mode {

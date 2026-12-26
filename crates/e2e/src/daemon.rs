@@ -1372,6 +1372,80 @@ pub fn listing_connections_reads_each_process_once() -> Result<(), String> {
     )
 }
 
+/// Attaches programs that do nothing to the kernel function executing passes through, as many as it takes for the
+/// kernel to refuse another; says so, and holds them until its input ends.
+const CROWD_EXEC: &str = r#"
+import ctypes, platform, re, struct, subprocess, sys
+types = subprocess.run(["bpftool", "btf", "dump", "file", "/sys/kernel/btf/vmlinux", "format", "raw"],
+                       capture_output=True, text=True, check=True).stdout
+target = int(re.search(r"^\[(\d+)\] FUNC 'begin_new_exec'", types, re.M).group(1))
+libc = ctypes.CDLL(None, use_errno=True)
+def bpf(command, attributes):
+    buffer = ctypes.create_string_buffer(attributes, 144)
+    return libc.syscall({"x86_64": 321, "aarch64": 280}[platform.machine()], command, buffer, 144)
+# r0 = 0; exit
+program = ctypes.create_string_buffer(bytes.fromhex("b700000000000000" "9500000000000000"), 16)
+license = ctypes.create_string_buffer(b"GPL")
+held = 0
+while held < 1000:
+    # BPF_PROG_LOAD of a BPF_PROG_TYPE_TRACING program (26) for BPF_TRACE_FENTRY (24) of the function.
+    load = struct.pack("=IIQQ", 26, 2, ctypes.addressof(program), ctypes.addressof(license)).ljust(68, b"\0")
+    load = (load + struct.pack("=I", 24)).ljust(108, b"\0") + struct.pack("=I", target)
+    loaded = bpf(5, load)
+    if loaded < 0:
+        sys.exit(f"loading: errno {ctypes.get_errno()}")
+    # BPF_RAW_TRACEPOINT_OPEN without a name attaches it to what it was loaded for.
+    if bpf(17, struct.pack("=QI", 0, loaded)) < 0:
+        break
+    held += 1
+print("full", held, flush=True)
+sys.stdin.read()
+"#;
+
+/// When the kernel doesn't let the daemon see programs being executed, it starts all the same, and its status says so.
+pub fn status_says_when_executed_programs_arent_seen() -> Result<(), String> {
+    let settings = "mode = \"monitor\"\n";
+    let warning = "programs aren't seen being executed";
+    let mut crowd = Command::new("python3")
+        .args(["-c", CROWD_EXEC])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    let mut full = String::new();
+    std::io::BufRead::read_line(
+        &mut std::io::BufReader::new(crowd.stdout.take().ok_or("no stdout")?),
+        &mut full,
+    )
+    .map_err(|e| e.to_string())?;
+    let unseen = Running::start("exec-unseen", settings).and_then(|mut daemon| {
+        let status = daemon.cli(&["status"])?;
+        daemon.stop()?;
+        Ok(status)
+    });
+    drop(crowd.stdin.take());
+    let _ = crowd.wait();
+    let mut daemon = Running::start("exec-seen", settings)?;
+    let seen = daemon.cli(&["status"])?;
+    daemon.stop()?;
+    let unseen = unseen?;
+    check(
+        full.starts_with("full"),
+        "the kernel function wasn't filled up",
+        &full,
+    )?;
+    check(
+        unseen.contains(warning),
+        "the status doesn't say that executed programs aren't seen",
+        &format!("{full}{unseen}"),
+    )?;
+    check(
+        !seen.contains(warning),
+        "the status warns although executed programs are seen",
+        &seen,
+    )
+}
+
 /// Rules are changed in bulk as one batch that one undo reverts, and the lint finds duplicates and rules on binaries
 /// that are gone.
 pub fn rules_are_edited_in_bulk_and_linted() -> Result<(), String> {

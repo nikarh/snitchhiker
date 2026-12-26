@@ -1643,6 +1643,7 @@ fn status(daemon: &Daemon) -> v1::Status {
         open_alerts,
         pending_prompts: u32::try_from(daemon.shared.broker.count()).unwrap_or(u32::MAX),
         clients: u32::try_from(connected()).unwrap_or(u32::MAX),
+        exec_unseen: daemon.exec_unseen(),
     }
 }
 

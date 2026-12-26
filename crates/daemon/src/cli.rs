@@ -1775,7 +1775,7 @@ fn spec_from_args(args: &mut pico_args::Arguments) -> Result<RuleSpec, Error> {
 }
 
 fn format_status(status: &v1::Status) -> String {
-    format!(
+    let mut text = format!(
         "version          {}\nmode             {:?}\nno match         {:?}\nfail open        {}\nrules            {}\n\
          decided          {}\ndropped events   {}\npending prompts  {}\nclients          {}\nopen alerts      {}\n",
         status.daemon_version,
@@ -1788,7 +1788,14 @@ fn format_status(status: &v1::Status) -> String {
         status.pending_prompts,
         status.clients,
         status.open_alerts,
-    )
+    );
+    if status.exec_unseen {
+        text.push_str(
+            "warning          programs aren't seen being executed (the daemon's log says why): one that connects and at \
+             once becomes another may pass for it\n",
+        );
+    }
+    text
 }
 
 /// `Apps/curl/`: the folders a rule is in, from the top.

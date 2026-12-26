@@ -291,6 +291,10 @@ const SCENARIOS: &[Scenario] = &[
         daemon::listing_connections_reads_each_process_once,
     ),
     (
+        "daemon/status-says-when-executed-programs-arent-seen",
+        daemon::status_says_when_executed_programs_arent_seen,
+    ),
+    (
         "daemon/opensnitch-rules-import-and-apply",
         daemon::opensnitch_rules_import_and_apply,
     ),

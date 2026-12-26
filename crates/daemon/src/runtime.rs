@@ -707,6 +707,12 @@ impl Daemon {
         option_env!("SNITCHHIKER_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"))
     }
 
+    /// Whether the kernel doesn't let the daemon see programs being executed.
+    #[must_use]
+    pub fn exec_unseen(&self) -> bool {
+        self.shared.attribution.exec_error().is_some()
+    }
+
     /// The store, for the API's reads and writes.
     #[track_caller]
     pub fn store(&self) -> crate::locked::Guard<'_> {
