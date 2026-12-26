@@ -43,7 +43,7 @@ pub enum Tier {
 pub enum Expiry {
     #[default]
     Never,
-    /// Until the daemon restarts; never written to disk.
+    /// Until the daemon restarts, which deletes the rule.
     UntilRestart,
     /// Unix time in milliseconds.
     At(u64),
