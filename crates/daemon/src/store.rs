@@ -322,6 +322,15 @@ CREATE INDEX rollups_by_key ON rollups_by(dimension, key, hour);
     r"
 ALTER TABLE events ADD COLUMN interface INTEGER REFERENCES strings(id);
 ",
+    // The system firewall on trial and the one to go back to unless it is confirmed (one row, or none). A database may
+    // have the table already, from a build that made it apart from the migrations.
+    r"
+CREATE TABLE IF NOT EXISTS system_trial (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    tried TEXT NOT NULL,
+    previous TEXT NOT NULL
+);
+",
 ];
 
 /// The Explorer's statement: `group` the rollups of an hour range, optionally of one value of `filter`, the busiest
@@ -405,15 +414,6 @@ pub struct Event {
     /// The interface it left through (forwarded: came in through), by name.
     pub interface: Option<std::sync::Arc<str>>,
 }
-
-/// The system firewall on trial and the one to go back to unless it is confirmed (one row, or none). Not a migration: a
-/// database that counts one the other releases of the daemon don't have would miss theirs of the same index.
-const SYSTEM_TRIAL: &str = "
-CREATE TABLE IF NOT EXISTS system_trial (
-    id INTEGER PRIMARY KEY CHECK (id = 1),
-    tried TEXT NOT NULL,
-    previous TEXT NOT NULL
-)";
 
 /// Named statements; the only SQL the daemon runs.
 pub const STATEMENTS: &[(&str, &str)] = &[
@@ -1656,7 +1656,6 @@ impl Store {
             )?;
             transaction.commit()?;
         }
-        connection.execute_batch(SYSTEM_TRIAL)?;
         let totals_hour: Option<i64> = connection
             .prepare_cached(sql("totals_hour.get")?)?
             .query_row([], |row| row.get(0))
@@ -3858,6 +3857,26 @@ mod tests {
             !details.iter().any(|d| d.contains("TEMP B-TREE")),
             "{details:?}"
         );
+    }
+
+    /// A table made anywhere else wouldn't be counted in `user_version`: nothing would say which databases have it.
+    #[test]
+    fn the_migrations_make_the_whole_schema() {
+        let schema = |connection: &Connection| -> Vec<(String, Option<String>)> {
+            connection
+                .prepare("SELECT name, sql FROM sqlite_master ORDER BY name")
+                .unwrap()
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap()
+        };
+        let migrated = Connection::open_in_memory().unwrap();
+        for migration in MIGRATIONS {
+            migrated.execute_batch(migration).unwrap();
+        }
+        let opened = Store::in_memory().unwrap();
+        assert_eq!(schema(&opened.connection), schema(&migrated));
     }
 
     #[test]
