@@ -732,6 +732,40 @@ fn namespace(name: &str) -> Result<(), String> {
     )
 }
 
+/// Something is mounted while the daemon can't look at which namespaces there are (it has no file descriptor left): it
+/// goes on deciding inside those it knows, and finds the ones added meanwhile once it can. A name among them that
+/// leads nowhere doesn't keep it from that.
+pub fn namespaces_that_cant_be_listed_stay_decided() -> Result<(), String> {
+    let mut daemon = Running::start("netns-list", "mode = \"enforce\"\nno_match = \"deny\"\n")?;
+    namespace("e2e-known")?;
+    let _ = run("ip", &["netns", "del", "e2e-added"]);
+    let astray = "/run/netns/e2e-astray";
+    let _ = std::fs::remove_file(astray);
+    std::os::unix::fs::symlink("e2e-astray", astray).map_err(|e| e.to_string())?;
+    let limits = daemon.limit_files("3")?;
+    // A mount too, which has the daemon look.
+    run("ip", &["netns", "add", "e2e-added"])?;
+    let let_go = eventually(Duration::from_secs(2), || !queue_bound("e2e-known"));
+    daemon.limit_files(&limits)?;
+    let added = eventually(Duration::from_secs(10), || queue_bound("e2e-added"));
+    let known = queue_bound("e2e-known");
+    let _ = std::fs::remove_file(astray);
+    for name in ["e2e-known", "e2e-added"] {
+        run("ip", &["netns", "del", name])?;
+    }
+    daemon.stop()?;
+    check(
+        !let_go && known,
+        "the daemon let go of a namespace it couldn't look for",
+        &format!("let go {let_go}, decided after {known}"),
+    )?;
+    check(
+        added,
+        "a namespace added meanwhile isn't decided inside",
+        "no queue is bound in it",
+    )
+}
+
 /// Has the daemon lose its queue in a namespace, and leaves it without a file descriptor to set it up again: more
 /// announcements about tables in there than its socket has room for. `nft` runs a script in the namespace. Returns the
 /// limit of open files the daemon had.

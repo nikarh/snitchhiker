@@ -420,6 +420,10 @@ const SCENARIOS: &[Scenario] = &[
         containers::a_namespace_that_loses_one_of_two_names_stays_decided,
     ),
     (
+        "containers/namespaces-that-cant-be-listed-stay-decided",
+        containers::namespaces_that_cant_be_listed_stay_decided,
+    ),
+    (
         "containers/a-lost-queue-is-set-up-again-in-its-namespace",
         containers::a_lost_queue_is_set_up_again_in_its_namespace,
     ),

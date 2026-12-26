@@ -38,7 +38,7 @@ const NAMED: &str = "/proc/1/root/run/netns";
 /// Init's mounts, which signal their changes.
 const MOUNTS: &str = "/proc/1/mountinfo";
 
-/// How long to wait between two tries to set a namespace's queue up again.
+/// How long to wait between two tries, to set a namespace's queue up again or to see which namespaces there are.
 const RETRY: Duration = Duration::from_secs(1);
 
 /// The longest wait between two tries to set a namespace's queue up: it grows from [`RETRY`] with each that fails.
@@ -184,9 +184,22 @@ impl Namespaces {
         self.lock().remove(&inode);
     }
 
-    /// Manages the named namespaces mounted now, and lets go of those unmounted.
+    /// Manages the named namespaces mounted now, and lets go of those unmounted. Tries again until it can tell which
+    /// are: nothing else would, before the next mount.
     fn sync_named(&self) {
-        let mounted = named_namespaces();
+        let mut failed = false;
+        while let Err(error) = self.try_sync_named() {
+            if !failed {
+                warn!(%error, "looking for named network namespaces; trying again");
+            }
+            failed = true;
+            thread::sleep(RETRY);
+        }
+    }
+
+    /// Fails without letting go of any if it can't tell which are mounted.
+    fn try_sync_named(&self) -> std::io::Result<()> {
+        let mounted = named_namespaces()?;
         let mut managed = self.lock();
         // Unmounted: dropping the pipe's end ends the namespace's thread, which forgets it. By inode: a name may have
         // gone to another namespace since, and a namespace have another name left.
@@ -204,12 +217,17 @@ impl Namespaces {
             }
         }
         let mut new = Vec::new();
+        let mut result = Ok(());
         for (name, path, inode) in mounted {
             if managed.contains_key(&inode) {
                 continue;
             }
-            let Ok((ended, end)) = rustix::pipe::pipe() else {
-                continue;
+            let (ended, end) = match rustix::pipe::pipe() {
+                Ok(pipe) => pipe,
+                Err(error) => {
+                    result = Err(error.into());
+                    break;
+                }
             };
             managed.insert(
                 inode,
@@ -224,6 +242,7 @@ impl Namespaces {
         for (source, inode) in new {
             self.send(source, inode);
         }
+        result
     }
 }
 
@@ -239,27 +258,30 @@ fn key_of(name: &str) -> Arc<str> {
 
 /// The named namespaces mounted under [`NAMED`]: their names, paths and inodes. A name for the daemon's own namespace
 /// is left out: it is decided already.
-fn named_namespaces() -> Vec<(String, PathBuf, u64)> {
-    let Ok(own) = std::fs::metadata("/proc/self/ns/net") else {
-        return Vec::new();
+fn named_namespaces() -> std::io::Result<Vec<(String, PathBuf, u64)>> {
+    let own = std::fs::metadata("/proc/self/ns/net")?;
+    let entries = match std::fs::read_dir(NAMED) {
+        // Made with the first of them.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        entries => entries?,
     };
-    let Ok(entries) = std::fs::read_dir(NAMED) else {
-        return Vec::new();
-    };
-    entries
-        .flatten()
-        .filter_map(|entry| {
-            let meta = std::fs::metadata(entry.path()).ok()?;
-            // Before its mount (or after), the file is an ordinary empty one.
-            (meta.dev() == own.dev() && meta.ino() != own.ino()).then(|| {
-                (
-                    entry.file_name().to_string_lossy().into_owned(),
-                    entry.path(),
-                    meta.ino(),
-                )
-            })
-        })
-        .collect()
+    let mut found = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        // Deleted since, or something else that doesn't lead anywhere: no reason to miss the others.
+        let Ok(meta) = std::fs::metadata(entry.path()) else {
+            continue;
+        };
+        // Before its mount (or after), the file is an ordinary empty one.
+        if meta.dev() == own.dev() && meta.ino() != own.ino() {
+            found.push((
+                entry.file_name().to_string_lossy().into_owned(),
+                entry.path(),
+                meta.ino(),
+            ));
+        }
+    }
+    Ok(found)
 }
 
 /// Follows mounts and unmounts under [`NAMED`].
