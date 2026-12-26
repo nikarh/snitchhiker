@@ -183,8 +183,8 @@ else
   fail tray-shows-waiting-prompts "the tray item didn't register, or didn't ask for attention" "${out}"
 fi
 
-# 5. The session check: under the compositor, the virtual input it offers every client (sway does) but no proxy; through a
-# proxy of its socket, the proxy; under X11, X11.
+# 5. The session check: under the compositor, the virtual input and the window control it offers every client (sway does)
+# but no proxy; through a proxy of its socket, the proxy; under X11, X11.
 ui "${shots}/session" '
 runtime=/run/user/$uid
 rm -f $runtime/wayland-proxy
@@ -197,12 +197,13 @@ printf "direct[%s] proxied[%s] x11[%s]\n" "$direct" "$proxied" "$x11" > /tmp/des
 pkill -f wayland-proxy || true' >/dev/null 2>&1
 out=$(result)
 if grep -q 'direct\[Virtual input open to all: .*offers zwp_virtual_keyboard_manager_v1 and zwlr_virtual_pointer_manager_v1' <<<"${out}" \
+  && grep -q 'direct\[[^]]*|Window control open to all: ' <<<"${out}" \
   && ! grep -q "direct\[[^]]*Unknown display server" <<<"${out}" \
   && grep -q 'proxied\[Unknown display server: .*leads to /usr/bin/socat' <<<"${out}" \
   && grep -q 'x11\[X11 session: ' <<<"${out}"; then
   pass session-weaknesses-are-warned-about
 else
-  fail session-weaknesses-are-warned-about "the session check didn't tell the compositor from a proxy, X11, or the virtual input offered" "${out}"
+  fail session-weaknesses-are-warned-about "the session check didn't tell the compositor from a proxy, X11, or the virtual input and window control offered" "${out}"
 fi
 
 # 6. OpenSnitch imported in the app: the preview's Import adds the rules that convert; the system firewall stays.
