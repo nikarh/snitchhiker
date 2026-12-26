@@ -27,6 +27,9 @@ RestartSec=1s
 # throttled, then restarted, rather than starving the machine.
 MemoryHigh=256M
 MemoryMax=384M
+# Deciding inside a network namespace takes 5 descriptors: the usual 1024 are used up by fewer than 200 of them, and
+# nothing in the others is decided. This is enough for as many as the memory above is.
+LimitNOFILE=16384
 # Two malloc arenas rather than one per thread: memory one thread freed serves the others instead of staying resident.
 Environment=MALLOC_ARENA_MAX=2
 RuntimeDirectory=snitchhiker

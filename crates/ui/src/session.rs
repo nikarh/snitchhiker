@@ -34,7 +34,7 @@ const VIRTUAL_INPUT: [&str; 2] = [
 ];
 
 /// The protocol with which a Wayland client raises, focuses, minimises or closes other clients' windows.
-const WINDOW_CONTROL: &str = "zwlr_foreign_toplevel_management_v1";
+const WINDOW_CONTROL: &str = "zwlr_foreign_toplevel_manager_v1";
 
 /// A reason the session is less safe than it could be.
 #[derive(Debug, Clone, PartialEq, Eq)]
