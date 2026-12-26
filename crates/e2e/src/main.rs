@@ -420,6 +420,18 @@ const SCENARIOS: &[Scenario] = &[
         containers::a_namespace_that_loses_one_of_two_names_stays_decided,
     ),
     (
+        "containers/a-lost-queue-is-set-up-again-in-its-namespace",
+        containers::a_lost_queue_is_set_up_again_in_its_namespace,
+    ),
+    (
+        "containers/a-namespace-that-cant-be-set-up-at-first-is-decided",
+        containers::a_namespace_that_cant_be_set_up_at_first_is_decided,
+    ),
+    (
+        "containers/a-rootless-containers-lost-queue-leaves-it-to-the-host",
+        containers::a_rootless_containers_lost_queue_leaves_it_to_the_host,
+    ),
+    (
         "containers/an-answer-decides-nothing-in-another-namespace",
         containers::an_answer_decides_nothing_in_another_namespace,
     ),

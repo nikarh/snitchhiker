@@ -14,6 +14,8 @@ An alert is something worth looking at that doesn't need an answer now, unlike a
 | The daemon stopped unexpectedly | At start, when the last run didn't stop cleanly: it crashed, was killed, or the machine lost power. |
 | Something removed an nftables table | Another tool deleted the daemon's table or the [system firewall](/guides/system-firewall/)'s (a `nft flush ruleset`, typically). The table is put back at once. |
 | The kernel dropped packets waiting for a decision | The daemon's queues overflowed: new connections were refused while that lasted. |
+| Deciding inside a network namespace was interrupted, or fails | The daemon's queue inside a [rootless container's or a named namespace](/guides/containers/) failed, or couldn't be set up. It is tried again, at first every second and later every ten. Until it works, a named namespace's connections aren't decided, and a rootless container's are decided on the host, where their program isn't known. |
+| Deciding inside a network namespace works | After an alert that it fails: the queue is set up, and has worked for ten seconds. |
 | Connections weren't recorded | The database couldn't keep up, so some decided connections are missing from the history. |
 | Reloading the rules failed | A rule file in `rules.d` is invalid; the rules from before stay in effect. |
 | A dangerous action | A client was allowed one: loosening the policy, turning the system firewall off (audited, no [step-up](/reference/configuration/#step_up) from a local client), pairing a device, unpairing or muting another, changing agents' envelopes. |

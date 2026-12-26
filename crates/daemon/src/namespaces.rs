@@ -17,7 +17,7 @@
 use std::collections::HashMap;
 use std::os::fd::{AsFd as _, OwnedFd};
 use std::os::unix::fs::MetadataExt as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
@@ -25,9 +25,10 @@ use std::time::{Duration, Instant};
 
 use snitchhiker_netfilter::netlink::Writer;
 use snitchhiker_netfilter::nftables::{Monitor, Table, encode_install};
-use snitchhiker_netfilter::queue::{Queue, Verdict};
-use tracing::{debug, info, warn};
+use snitchhiker_netfilter::queue::{Queue, Verdict, VerdictWriter};
+use tracing::{debug, error, info, warn};
 
+use crate::contexts::Identified;
 use crate::runtime::{Daemon, Shared};
 
 /// Where named namespaces are mounted, as init sees it. The service has mounts of its own, and `ip netns` cuts the
@@ -37,10 +38,22 @@ const NAMED: &str = "/proc/1/root/run/netns";
 /// Init's mounts, which signal their changes.
 const MOUNTS: &str = "/proc/1/mountinfo";
 
+/// How long to wait between two tries to set a namespace's queue up again.
+const RETRY: Duration = Duration::from_secs(1);
+
+/// The longest wait between two tries to set a namespace's queue up: it grows from [`RETRY`] with each that fails.
+const RETRY_MOST: Duration = Duration::from_secs(10);
+
+/// How long a queue has to last for losing it once more to be news.
+const RECOVERED: Duration = Duration::from_secs(60);
+
+/// How long a queue has to last to be told as working again.
+const HELD: Duration = Duration::from_secs(10);
+
 /// How a managed namespace is entered, and what says it ended.
 enum Source {
     /// A container's process: entered through it, ended with it.
-    Process(u32),
+    Process(u32, Arc<Identified>),
     /// A named namespace: entered through its mount; ended when the manager drops the other end of this pipe.
     Named { path: PathBuf, ended: OwnedFd },
 }
@@ -80,9 +93,9 @@ impl Namespaces {
         })
     }
 
-    fn ready(&self, inode: u64) {
+    fn set_ready(&self, inode: u64, ready: bool) {
         if let Some(entry) = self.lock().get_mut(&inode) {
-            entry.ready = true;
+            entry.ready = ready;
         }
     }
 
@@ -97,9 +110,9 @@ impl Namespaces {
         }
     }
 
-    /// Asks for the network namespace `inode` of process `pid` (a container's) to be decided inside, until the
+    /// Asks for the network namespace `inode` of process `pid` (of `container`) to be decided inside, until the
     /// process ends; from the packet path, so the work is the manager thread's. Nothing happens if it is managed.
-    pub fn request(&self, pid: u32, inode: u64) {
+    pub fn request(&self, pid: u32, inode: u64, container: &Arc<Identified>) {
         {
             let mut managed = self.lock();
             if managed.contains_key(&inode) {
@@ -113,7 +126,7 @@ impl Namespaces {
                 },
             );
         }
-        self.send(Source::Process(pid), inode);
+        self.send(Source::Process(pid, Arc::clone(container)), inode);
     }
 
     /// Starts the manager thread, which starts a thread for each namespace to manage, and the watch of named ones.
@@ -139,8 +152,7 @@ impl Namespaces {
                                 namespaces.forget(inode);
                                 match ended {
                                     // It may have got a name since, passed over as it was still managed.
-                                    Ok(true) => namespaces.sync_named(),
-                                    Ok(false) => {}
+                                    Ok(()) => namespaces.sync_named(),
                                     Err(error) => {
                                         warn!(%error, inode, "deciding inside a namespace");
                                     }
@@ -148,8 +160,11 @@ impl Namespaces {
                             },
                         );
                         if let Err(error) = spawned {
-                            warn!(%error, "starting a namespace's thread");
+                            warn!(%error, "starting a namespace's thread; trying again");
                             daemon.shared.namespaces.forget(inode);
+                            // A container's is asked for again with its next connection, which the host decides.
+                            thread::sleep(RETRY);
+                            daemon.shared.namespaces.sync_named();
                         }
                     }
                 })?;
@@ -282,58 +297,299 @@ fn install(table: &Table) -> std::io::Result<()> {
     socket.transact(&writer, batch.first, batch.last)
 }
 
-/// The namespace's thread: in the namespace from its first line, until it ends (true) or its queue is lost.
-fn run(daemon: &Arc<Daemon>, source: Source, inode: u64) -> std::io::Result<bool> {
+/// What deciding inside a namespace takes: the announcements of its tables, its queue, and what answers for prompts.
+type Inside = (Monitor, Queue, VerdictWriter);
+
+/// Puts the queue and the table in place in this thread's network namespace.
+fn set_up(table: &Table) -> std::io::Result<Inside> {
+    let monitor = Monitor::open()?;
+    // The queue before the table: one another program holds leaves nothing in place.
+    let queue = Queue::bind(table.queue)?;
+    let writer = queue.verdict_writer()?;
+    install(table)?;
+    Ok((monitor, queue, writer))
+}
+
+/// The wait after one of `pause`, when that try failed too.
+fn longer(pause: Duration) -> Duration {
+    (pause * 2).min(RETRY_MOST)
+}
+
+/// Waits for `pause`; whether the namespace ended meanwhile.
+fn ended_meanwhile(ended: &OwnedFd, pause: Duration) -> bool {
+    use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
+    let wait = PollTimeout::try_from(pause).unwrap_or(PollTimeout::MAX);
+    poll(&mut [PollFd::new(ended.as_fd(), PollFlags::POLLIN)], wait).map_or_else(
+        |_| {
+            // Never a reason to give the namespace up, nor to try again without a pause.
+            thread::sleep(pause);
+            false
+        },
+        |ready| ready > 0,
+    )
+}
+
+/// Moves this thread (only: the daemon's others stay where they are) into the network namespace `inode`, found at
+/// `path`.
+fn enter(path: &Path, inode: u64, host: u32) -> std::io::Result<()> {
+    let namespace = std::fs::File::open(path)?;
+    // The process or the mount may be another's by now. In the daemon's own namespace, the table installed next would
+    // replace the daemon's.
+    let opened = namespace.metadata()?.ino();
+    if opened != inode || opened == u64::from(host) {
+        return Err(std::io::Error::other(
+            "another network namespace took its place",
+        ));
+    }
+    rustix::thread::move_into_link_name_space(
+        namespace.as_fd(),
+        Some(rustix::thread::LinkNameSpaceType::Network),
+    )?;
+    Ok(())
+}
+
+/// Whether `error` is the daemon or the system running out of something, which says nothing about what was asked for.
+fn is_shortage(error: &std::io::Error) -> bool {
+    use nix::libc::{EMFILE, ENFILE, ENOBUFS, ENOMEM};
+    matches!(
+        error.raw_os_error(),
+        Some(EMFILE | ENFILE | ENOBUFS | ENOMEM)
+    )
+}
+
+/// The namespace's thread, until the namespace ends. A queue that can't be set up, or is lost on the way, is tried
+/// again for as long as it takes: with nothing bound to it, the table lets the namespace's traffic pass.
+fn run(daemon: &Arc<Daemon>, source: Source, inode: u64) -> std::io::Result<()> {
     let shared = &daemon.shared;
-    let (namespace, ended): (std::fs::File, OwnedFd) = match source {
-        Source::Process(pid) => {
+    let (path, ended, container) = match source {
+        Source::Process(pid, container) => {
             let pidfd = rustix::process::pidfd_open(
                 rustix::process::Pid::from_raw(i32::try_from(pid).unwrap_or(-1))
                     .ok_or_else(|| std::io::Error::other("no such process"))?,
                 rustix::process::PidfdFlags::empty(),
             )?;
-            (std::fs::File::open(format!("/proc/{pid}/ns/net"))?, pidfd)
+            let path = PathBuf::from(format!("/proc/{pid}/ns/net"));
+            (path, pidfd, Some(container))
         }
-        Source::Named { path, ended } => (std::fs::File::open(path)?, ended),
+        Source::Named { path, ended } => (path, ended, None),
     };
-    // The process or the mount may be another's by now. In the daemon's own namespace, the table installed below would
-    // replace the daemon's.
-    let opened = namespace.metadata()?.ino();
-    if opened != inode || opened == u64::from(shared.netns) {
-        return Err(std::io::Error::other(
-            "another network namespace took its place",
-        ));
-    }
-    // This thread only: the daemon's others stay where they are.
-    rustix::thread::move_into_link_name_space(
-        namespace.as_fd(),
-        Some(rustix::thread::LinkNameSpaceType::Network),
-    )?;
-    drop(namespace);
     let netns = u32::try_from(inode).unwrap_or(0);
     let table = table(shared);
-    let mut monitor = Monitor::open()?;
-    // The queue before the table: one another program holds leaves nothing in place.
-    let mut queue = Queue::bind(table.queue)?;
-    install(&table)?;
-    let writer = shared.broker.add_writer(queue.verdict_writer()?);
-    shared.namespaces.ready(inode);
-    info!(inode, name = ?shared.namespaces.named(inode).map(|n| n.0), "deciding inside a network namespace");
-    let served = serve(
+    let mut entered = false;
+    let mut news = News {
         daemon,
-        &mut queue,
-        &mut monitor,
-        &table,
-        &ended,
-        (writer, netns),
-    );
-    let ended = served.is_ok();
-    if let Err(error) = served {
-        crate::runtime::queue_lost(table.queue, Some(inode), &error.into());
+        inode,
+        container,
+        told: Told::default(),
+    };
+    // What the queue failed with, and how long it had worked.
+    let mut lost: Option<(std::io::Error, Duration)> = None;
+    loop {
+        let mut first = true;
+        let mut pause = RETRY;
+        let (mut monitor, mut queue, writer) = loop {
+            let tried = if entered {
+                set_up(&table)
+            } else {
+                enter(&path, inode, shared.netns).and_then(|()| {
+                    entered = true;
+                    set_up(&table)
+                })
+            };
+            if let Err(error) = &tried
+                && !entered
+                && !is_shortage(error)
+            {
+                // It is gone, or no longer what was asked for.
+                return tried.map(drop);
+            }
+            if first {
+                news.failed(lost.as_ref(), tried.as_ref().err());
+            }
+            first = false;
+            match tried {
+                Ok(inside) => break inside,
+                Err(error) => {
+                    debug!(%error, inode, "setting up the queue in a network namespace");
+                    if ended_meanwhile(&ended, pause) {
+                        return Ok(());
+                    }
+                    pause = longer(pause);
+                }
+            }
+        };
+        let writer = shared.broker.add_writer(writer);
+        shared.namespaces.set_ready(inode, true);
+        info!(inode, name = ?shared.namespaces.named(inode).map(|n| n.0), "deciding inside a network namespace");
+        let since = Instant::now();
+        let served = serve(
+            daemon,
+            &mut queue,
+            &mut monitor,
+            &table,
+            &ended,
+            (writer, netns),
+            &mut news,
+        );
+        // Until it is ready again, a helper's connections for the namespace are decided on the host.
+        shared.namespaces.set_ready(inode, false);
+        shared.broker.remove_writer(writer);
+        let Err(error) = served else {
+            debug!(inode, "a network namespace is let go");
+            return Ok(());
+        };
+        error!(%error, inode, "the queue in a network namespace failed: setting it up again");
+        // Unbound first: the new one takes its number.
+        drop((monitor, queue));
+        let lasted = since.elapsed();
+        if lasted < RETRY && ended_meanwhile(&ended, RETRY) {
+            return Ok(());
+        }
+        lost = Some((error, lasted));
     }
-    shared.broker.remove_writer(writer);
-    debug!(inode, "a network namespace is let go");
-    Ok(ended)
+}
+
+/// What was told last about the queue in a namespace.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum Told {
+    /// Nothing, or nothing that matters any longer.
+    #[default]
+    Nothing,
+    /// That it works, after a failure.
+    Works,
+    /// That it doesn't.
+    Down,
+}
+
+impl Told {
+    /// The queue failed after working for `lasted`, and is set up again already (`repaired`) or isn't; whether to tell.
+    /// One that keeps failing is told once, not each time, but never left told as working while it doesn't.
+    fn failed(&mut self, lasted: Duration, repaired: bool) -> bool {
+        if lasted >= RECOVERED {
+            *self = Self::Nothing;
+        }
+        let now = if repaired { Self::Works } else { Self::Down };
+        let tell = *self == Self::Nothing || (*self == Self::Works && now == Self::Down);
+        if tell {
+            *self = now;
+        }
+        tell
+    }
+
+    /// The queue has worked for [`HELD`]; whether to tell.
+    fn held(&mut self) -> bool {
+        let tell = *self == Self::Down;
+        if tell {
+            *self = Self::Works;
+        }
+        tell
+    }
+}
+
+/// Tells about the queue in one namespace, through alerts.
+struct News<'a> {
+    daemon: &'a Daemon,
+    inode: u64,
+    /// For a container's namespace: the container.
+    container: Option<Arc<Identified>>,
+    told: Told,
+}
+
+impl News<'_> {
+    /// The namespace, as people know it.
+    fn whose(&self) -> String {
+        if let Some(found) = &self.container {
+            let container = &found.container;
+            let name = if container.name.is_empty() {
+                container.id.chars().take(12).collect()
+            } else {
+                container.label()
+            };
+            return format!("{} container {name}", container.runtime);
+        }
+        self.daemon
+            .shared
+            .namespaces
+            .named(self.inode)
+            .map_or_else(|| self.inode.to_string(), |(name, _)| name.to_string())
+    }
+
+    /// The queue was tried to be set up, `lost` (with what, after how long) or for the first time, and that failed
+    /// with `again` or worked.
+    fn failed(
+        &mut self,
+        lost: Option<&(std::io::Error, Duration)>,
+        again: Option<&std::io::Error>,
+    ) {
+        let what = match (lost, again) {
+            (None, None) => return,
+            (None, Some(error)) => format!("Its queue can't be set up: {error}."),
+            (Some((error, _)), None) => format!("Its queue failed ({error}) and was set up again."),
+            (Some((error, _)), Some(again)) => {
+                format!("Its queue failed ({error}), and setting it up again fails too: {again}.")
+            }
+        };
+        let lasted = lost.map_or(Duration::ZERO, |(_, lasted)| *lasted);
+        if !self.told.failed(lasted, again.is_none()) {
+            return;
+        }
+        // What the host sees of a container's connections, it decides; of a named namespace's, it sees nothing.
+        let on_host = self.container.is_some();
+        let meanwhile = match (again.is_some(), on_host) {
+            (false, false) => "Connections made in between weren't decided.",
+            (false, true) => {
+                "Connections made in between were decided on the host, where their program isn't known."
+            }
+            (true, false) => {
+                "Connections in there aren't decided until it succeeds; it is tried at least every ten seconds."
+            }
+            (true, true) => {
+                "Until it succeeds, its connections are decided on the host, where their program isn't known: only rules \
+                 on the container hold. It is tried at least every ten seconds."
+            }
+        };
+        self.raise(
+            "queue_lost",
+            if again.is_some() {
+                "fails"
+            } else {
+                "was interrupted"
+            },
+            format!("{what} {meanwhile}"),
+        );
+    }
+
+    /// The queue has worked for [`HELD`].
+    fn held(&mut self) {
+        if self.told.held() {
+            self.raise(
+                "queue_back",
+                "works",
+                "Its queue is set up, and its connections are decided in there.".to_owned(),
+            );
+        }
+    }
+
+    fn raise(&self, kind: &'static str, how: &str, body: String) {
+        self.daemon.raise(&crate::alerts::NewAlert {
+            kind,
+            title: format!(
+                "Deciding inside the network namespace of {} {how}",
+                self.whose()
+            ),
+            body,
+            rule: None,
+        });
+    }
+}
+
+/// The time left until `at`, for a poll: none is no limit.
+fn until(at: Option<Instant>) -> nix::poll::PollTimeout {
+    at.map_or(nix::poll::PollTimeout::NONE, |at| {
+        let left = at.saturating_duration_since(Instant::now()).as_millis();
+        // A millisecond more: never woken just before it.
+        nix::poll::PollTimeout::from(u16::try_from(left + 1).unwrap_or(u16::MAX))
+    })
 }
 
 fn serve(
@@ -343,8 +599,9 @@ fn serve(
     table: &Table,
     ended: &OwnedFd,
     (writer, netns): (usize, u32),
+    news: &mut News<'_>,
 ) -> std::io::Result<()> {
-    use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
+    use nix::poll::{PollFd, PollFlags, poll};
     let shared = &daemon.shared;
     let mut processes = crate::process::ProcessCache::new(shared.host);
     let mut senders = crate::forward::Senders::default();
@@ -353,13 +610,11 @@ fn serve(
     let mut own: usize = 1;
     // When to try again to put the table back, after a failure.
     let mut again: Option<Instant> = None;
+    // When to tell that the queue works, after telling that it doesn't.
+    let mut held = (news.told == Told::Down).then(|| Instant::now() + HELD);
     loop {
         let (packets, tampered, ended) = {
-            let wait = again.map_or(PollTimeout::NONE, |at| {
-                let left = at.saturating_duration_since(Instant::now()).as_millis();
-                // A millisecond more: never woken just before it.
-                PollTimeout::from(u16::try_from(left + 1).unwrap_or(u16::MAX))
-            });
+            let wait = until(again.into_iter().chain(held).min());
             let mut fds = [
                 PollFd::new(queue.as_fd(), PollFlags::POLLIN),
                 PollFd::new(monitor.as_fd(), PollFlags::POLLIN),
@@ -371,6 +626,10 @@ fn serve(
         };
         if ended {
             return Ok(());
+        }
+        if held.is_some_and(|at| Instant::now() >= at) {
+            held = None;
+            news.held();
         }
         // Counted rather than the table looked for: one of the same name could have replaced it.
         let removed = if !tampered {
@@ -440,5 +699,56 @@ fn serve(
         for &(id, verdict) in &verdicts {
             queue.verdict(id, verdict)?;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SOON: Duration = Duration::from_secs(1);
+
+    #[test]
+    fn the_wait_between_two_tries_grows_up_to_a_limit() {
+        let waits = std::iter::successors(Some(RETRY), |pause| Some(longer(*pause)));
+        let seconds: Vec<u64> = waits.take(6).map(|pause| pause.as_secs()).collect();
+        assert_eq!(seconds, [1, 2, 4, 8, 10, 10]);
+    }
+
+    #[test]
+    fn a_queue_that_keeps_failing_is_told_once() {
+        for repaired in [true, false] {
+            let mut told = Told::default();
+            assert!(told.failed(Duration::ZERO, repaired));
+            for _ in 0..100 {
+                assert!(!told.failed(SOON, repaired));
+            }
+            // After it worked for long, failing is news again.
+            assert!(told.failed(RECOVERED, repaired));
+        }
+    }
+
+    #[test]
+    fn a_queue_told_as_working_is_told_when_it_doesnt() {
+        let mut told = Told::default();
+        assert!(told.failed(RECOVERED, true));
+        assert!(told.failed(SOON, false));
+        assert!(!told.failed(SOON, false));
+        // Set up again at once, but not known to last.
+        assert!(!told.failed(SOON, true));
+        assert_eq!(told, Told::Down);
+    }
+
+    #[test]
+    fn a_queue_told_as_failing_is_told_once_when_it_works() {
+        let mut told = Told::default();
+        assert!(!told.held(), "nothing was told");
+        assert!(told.failed(Duration::ZERO, true));
+        assert!(!told.held(), "told as working already");
+        assert!(told.failed(SOON, false));
+        assert!(told.held());
+        assert!(!told.held());
+        assert!(!told.failed(HELD, true), "it works, as was told");
+        assert!(told.failed(HELD, false));
     }
 }

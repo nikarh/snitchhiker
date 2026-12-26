@@ -246,6 +246,28 @@ impl Running {
         Ok(self.child.as_ref().ok_or("not running")?.id())
     }
 
+    /// Limits the daemon's open files so that it can open `free` more; returns the limit it had.
+    pub fn leave_files(&self, free: u64) -> Result<String, String> {
+        let open: std::collections::HashSet<u64> =
+            std::fs::read_dir(format!("/proc/{}/fd", self.pid()?))
+                .map_err(|e| e.to_string())?
+                .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok())
+                .collect();
+        // The limit is on their numbers: the lowest free ones are given out.
+        let last = (0..)
+            .filter(|number| !open.contains(number))
+            .take(usize::try_from(free).unwrap_or(usize::MAX))
+            .last();
+        self.limit_files(&last.map_or(0, |last| last + 1).to_string())
+    }
+
+    /// Whether the daemon ended by itself.
+    pub fn ended(&mut self) -> bool {
+        self.child
+            .as_mut()
+            .is_none_or(|child| !matches!(child.try_wait(), Ok(None)))
+    }
+
     pub fn cli(&self, args: &[&str]) -> Result<String, String> {
         debug_assert!(self.child.is_some(), "the daemon isn't running");
         run("snitchhiker", args)

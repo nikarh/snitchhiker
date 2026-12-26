@@ -46,7 +46,7 @@ fn kind(kind: &str) -> &'static str {
         "alert_rule" => "alert rule",
         "crashed" => "daemon",
         "dropped_events" => "history",
-        "queue_overflow" => "queue",
+        "queue_overflow" | "queue_lost" | "queue_back" => "queue",
         "table_removed" => "firewall table",
         "rule_files" => "rule files",
         "dangerous_action" => "dangerous action",

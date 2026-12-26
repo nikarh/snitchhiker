@@ -309,7 +309,7 @@ impl Daemon {
                 .name(format!("queue-{number}"))
                 .spawn(move || {
                     if let Err(error) = decide_loop(&shared, queue, offset) {
-                        queue_lost(number, None, &error);
+                        queue_lost(number, &error);
                     }
                 })?;
         }
@@ -321,7 +321,7 @@ impl Daemon {
                 .name("dns".to_owned())
                 .spawn(move || {
                     if let Err(error) = dns_loop(&shared, queue) {
-                        queue_lost(number, None, &error);
+                        queue_lost(number, &error);
                     }
                 })?;
         }
@@ -1336,10 +1336,10 @@ fn queue_error(number: u16) -> impl Fn(std::io::Error) -> Error {
 }
 
 /// Ends the daemon, for the service to restart it: a queue nobody reads would hold its packets forever while a verdict
-/// writer keeps it bound, and let them pass once unbound, if its table has bypass. `netns` is the network namespace's
-/// inode, for a queue in another than the host's.
-pub fn queue_lost(number: u16, netns: Option<u64>, error: &Error) -> ! {
-    error!(%error, queue = number, netns, "a queue's thread failed: stopping");
+/// writer keeps it bound, and let them pass once unbound, if its table has bypass. Only for the host's queues: one in
+/// another network namespace is set up again there (`namespaces`), as this leaves the host undecided meanwhile.
+fn queue_lost(number: u16, error: &Error) -> ! {
+    error!(%error, queue = number, "a queue's thread failed: stopping");
     std::process::exit(1)
 }
 
@@ -1835,11 +1835,14 @@ pub(crate) fn decide(
     };
     // A helper's connection for a namespace decided inside was decided there already, with its program: deciding it
     // again here, knowing less, could only contradict that. Until then, the daemon starts deciding inside.
-    if helper && let Some((pid, inode)) = container.as_ref().and_then(|c| c.served) {
+    if helper
+        && let Some(found) = &container
+        && let Some((pid, inode)) = found.served
+    {
         if shared.namespaces.is_managed(inode) {
             return Decided::verdict(Verdict::Accept);
         }
-        shared.namespaces.request(pid, inode);
+        shared.namespaces.request(pid, inode, found);
     }
     // A network helper isn't the program: the one in the container is, unknown from out here.
     let process = if helper { None } else { process };
