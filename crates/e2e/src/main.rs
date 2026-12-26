@@ -287,6 +287,10 @@ const SCENARIOS: &[Scenario] = &[
         daemon::connections_are_listed_and_killed,
     ),
     (
+        "daemon/listing-connections-reads-each-process-once",
+        daemon::listing_connections_reads_each_process_once,
+    ),
+    (
         "daemon/opensnitch-rules-import-and-apply",
         daemon::opensnitch_rules_import_and_apply,
     ),

@@ -724,6 +724,7 @@ impl Daemon {
             .map(|(cookie, sent, read)| (cookie, (sent, read)))
             .collect();
         let mut processes = ProcessCache::new(self.shared.host);
+        let mut programs = HashMap::new();
         let names = self
             .shared
             .names
@@ -746,10 +747,16 @@ impl Daemon {
                     destination_port: socket.id.remote_port,
                 };
                 let owner = self.shared.attribution.owner(&key);
-                // The program that has the socket now, whichever opened it.
+                // The program that has the socket now, whichever opened it. The cache is of the programs that opened flows:
+                // each process is read once for this list.
                 let process = owner.and_then(|o| {
-                    let now = snitchhiker_ebpf::FlowOwner { exec_id: None, ..o };
-                    processes.get(&now, || true)
+                    programs
+                        .entry((o.pid, o.start_boottime))
+                        .or_insert_with(|| {
+                            let now = snitchhiker_ebpf::FlowOwner { exec_id: None, ..o };
+                            processes.get(&now, || true)
+                        })
+                        .clone()
                 });
                 let pid = owner.map_or(0, |o| o.pid);
                 let (sent, read) = bytes.get(&socket.cookie).copied().unwrap_or_default();

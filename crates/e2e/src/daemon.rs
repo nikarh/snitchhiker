@@ -7,7 +7,7 @@ use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::util::{check, run};
+use crate::util::{check, eventually, run};
 
 const DIR: &str = "/tmp/snitchhiker-daemon-test";
 const PIDFILE: &str = "/run/snitchhiker/snitchhikerd.pid";
@@ -266,6 +266,29 @@ impl Running {
         self.child
             .as_mut()
             .is_none_or(|child| !matches!(child.try_wait(), Ok(None)))
+    }
+
+    /// strace following every thread of the daemon, with `args`; returns once it does.
+    fn traced(&self, args: &[&str]) -> Result<Child, String> {
+        let mut strace = Command::new("strace")
+            .args(["-f", "-p", &self.pid()?.to_string()])
+            .args(args)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("strace: {e}"))?;
+        let mut line = String::new();
+        let mut stderr = std::io::BufReader::new(strace.stderr.take().ok_or("no stderr")?);
+        std::io::BufRead::read_line(&mut stderr, &mut line).map_err(|e| e.to_string())?;
+        // Read to its end, or strace would be stopped by a closed pipe.
+        thread::spawn(move || std::io::copy(&mut stderr, &mut std::io::sink()));
+        if line.contains("attached") {
+            Ok(strace)
+        } else {
+            let _ = strace.kill();
+            let _ = strace.wait();
+            Err(format!("strace didn't attach: {line}"))
+        }
     }
 
     pub fn cli(&self, args: &[&str]) -> Result<String, String> {
@@ -1272,6 +1295,66 @@ pub fn connections_are_listed_and_killed() -> Result<(), String> {
         killed.is_ok() && outcome.starts_with("killed"),
         "killing the connection didn't make the program's next send fail",
         &found,
+    )
+}
+
+/// Listing the live connections reads what a process is once, however many it has.
+pub fn listing_connections_reads_each_process_once() -> Result<(), String> {
+    const CONNECTIONS: usize = 100;
+    let (listener, port) = listener()?;
+    listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+    let mut daemon = Running::start("connections-once", "mode = \"monitor\"\n")?;
+    let script = format!(
+        "import os, socket, sys\nkept = [socket.create_connection(('127.0.0.1', {port})) for _ in range({CONNECTIONS})]\n\
+         print(os.getpid(), flush=True)\nsys.stdin.read()"
+    );
+    let mut python = Command::new("runuser")
+        .args(["-u", "mallory", "--", "python3", "-c", &script])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    let mut accepted = Vec::with_capacity(CONNECTIONS);
+    let all = eventually(Duration::from_secs(10), || {
+        while let Ok((connection, _)) = listener.accept() {
+            accepted.push(connection);
+        }
+        accepted.len() == CONNECTIONS
+    });
+    if !all {
+        let _ = python.kill();
+        let _ = python.wait();
+        return Err(format!(
+            "only {} of the program's {CONNECTIONS} connections arrived",
+            accepted.len()
+        ));
+    }
+    let mut pid = String::new();
+    std::io::BufRead::read_line(
+        &mut std::io::BufReader::new(python.stdout.take().ok_or("no stdout")?),
+        &mut pid,
+    )
+    .map_err(|e| e.to_string())?;
+    let pid = pid.trim().to_owned();
+    let trace = format!("{}/readlink.trace", daemon.dir());
+    let mut strace = daemon.traced(&["-e", "trace=readlink,readlinkat", "-o", &trace])?;
+    let listed = daemon.cli(&["connections"]);
+    // It lets go of the daemon, and writes what it saw.
+    run("kill", &["-INT", &strace.id().to_string()])?;
+    let _ = strace.wait();
+    // Ends with its input.
+    drop(python.stdin.take());
+    let _ = python.wait();
+    drop(accepted);
+    daemon.stop()?;
+    let listed = listed?;
+    let trace = std::fs::read_to_string(&trace).map_err(|e| e.to_string())?;
+    let rows = listed.lines().filter(|l| l.contains("/python3")).count();
+    let reads = trace.matches(&format!("\"/proc/{pid}/exe\"")).count();
+    check(
+        rows == CONNECTIONS && reads == 1,
+        "the program's connections aren't all listed, or it was read more than once",
+        &format!("{rows} connections of {pid}, read {reads} times"),
     )
 }
 
