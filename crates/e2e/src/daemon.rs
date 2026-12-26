@@ -675,16 +675,30 @@ pub fn an_until_restart_rule_ends_with_the_daemon() -> Result<(), String> {
     check(!after, "the rule still held after the restart", &left)
 }
 
-/// The daemon taking its own tables out when it stops isn't taken for someone else's doing.
+/// The daemon taking its own tables out when it stops isn't taken for someone else's doing. Its last step, exiting, is
+/// held up for a second: the thread that watches the tables has the time to put them back, if it would.
 pub fn stopping_is_no_tampering() -> Result<(), String> {
     let settings = "mode = \"enforce\"\nno_match = \"deny\"\nfail = \"open\"\n";
     let mut daemon = Running::start("stop-alert", settings)?;
-    for _ in 0..8 {
-        daemon.restart(settings)?;
-    }
+    let mut strace = daemon.traced(&[
+        "-e",
+        "trace=exit_group",
+        "-e",
+        "inject=exit_group:delay_enter=1000000",
+    ])?;
+    let stopping = Instant::now();
+    daemon.stop()?;
+    let took = stopping.elapsed();
+    let _ = strace.wait();
+    let tables = run("nft", &["list", "tables"])?;
+    daemon.restart(settings)?;
     let alerts = daemon.cli(&["alerts"])?;
     daemon.stop()?;
-    let tables = run("nft", &["list", "tables"])?;
+    check(
+        took >= Duration::from_secs(1),
+        "the daemon's exit wasn't held up: this scenario shows nothing",
+        &format!("stopped after {took:?}"),
+    )?;
     check(
         !alerts.contains("table_removed"),
         "stopping raised an alert about the daemon's own table",
