@@ -4,7 +4,7 @@
 use std::os::unix::process::CommandExt as _;
 use std::process::Command;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::daemon::Running;
 use crate::util::{check, run};
@@ -524,6 +524,41 @@ pub fn a_named_namespaces_traffic_is_decided_inside_it() -> Result<(), String> {
             || log.contains("deciding inside a network namespace"),
         "the daemon didn't start deciding inside the namespace",
         &found,
+    )
+}
+
+/// More namespaces than the daemon could hold descriptors for under the usual limit of 1024: the packaged service decides
+/// inside every one of them.
+pub fn the_packaged_service_decides_inside_hundreds_of_namespaces() -> Result<(), String> {
+    const NAMESPACES: usize = 250;
+    let _ = run("systemctl", &["stop", "snitchhikerd"]);
+    let names: Vec<String> = (0..NAMESPACES).map(|n| format!("e2e-many-{n}")).collect();
+    let added = names
+        .iter()
+        .try_for_each(|name| run("ip", &["netns", "add", name]).map(|_| ()));
+    let started = run("systemctl", &["start", "snitchhikerd"]);
+    let queues = ["cat", "/proc/net/netfilter/nfnetlink_queue"];
+    let mut undecided: Vec<&String> = names.iter().collect();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !undecided.is_empty() && Instant::now() < deadline {
+        // Without a queue bound in it, a namespace's table lets everything pass.
+        undecided.retain(|name| {
+            run("ip", &[&["netns", "exec", name], &queues[..]].concat())
+                .map_or(true, |bound| bound.is_empty())
+        });
+        thread::sleep(Duration::from_millis(20));
+    }
+    let count = undecided.len();
+    for name in &names {
+        let _ = run("ip", &["netns", "del", name]);
+    }
+    let _ = run("systemctl", &["stop", "snitchhikerd"]);
+    added?;
+    started?;
+    check(
+        count == 0,
+        "the service doesn't decide inside every namespace",
+        &format!("{count} of {NAMESPACES} have no queue bound"),
     )
 }
 

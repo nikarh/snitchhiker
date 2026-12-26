@@ -380,6 +380,10 @@ const SCENARIOS: &[Scenario] = &[
         containers::docker_on_its_nftables_backend_is_decided_too,
     ),
     (
+        "containers/the-packaged-service-decides-inside-hundreds-of-namespaces",
+        containers::the_packaged_service_decides_inside_hundreds_of_namespaces,
+    ),
+    (
         "containers/a-libvirt-vm-is-decided-by-its-name",
         containers::a_libvirt_vm_is_decided_by_its_name,
     ),
