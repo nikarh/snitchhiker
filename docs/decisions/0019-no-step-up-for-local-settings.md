@@ -17,7 +17,7 @@ node to enforce but never back.
 What does protect the app is the session it runs in: whether other processes can send it input or control its
 window. Under X11 any client can; under Wayland, a compositor that offers virtual keyboards and pointers to any client
 (`zwp_virtual_keyboard_manager_v1`, `zwlr_virtual_pointer_manager_v1`), a `/dev/uinput` the user may write, or window
-management of other clients' windows (`zwlr_foreign_toplevel_management_v1`) opens the same door.
+management of other clients' windows (`zwlr_foreign_toplevel_manager_v1`) opens the same door.
 
 ## Decision
 
