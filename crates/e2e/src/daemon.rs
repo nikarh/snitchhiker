@@ -241,6 +241,11 @@ impl Running {
             .join("\n"))
     }
 
+    /// The daemon's process.
+    pub fn pid(&self) -> Result<u32, String> {
+        Ok(self.child.as_ref().ok_or("not running")?.id())
+    }
+
     pub fn cli(&self, args: &[&str]) -> Result<String, String> {
         debug_assert!(self.child.is_some(), "the daemon isn't running");
         run("snitchhiker", args)

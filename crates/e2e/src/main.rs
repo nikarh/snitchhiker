@@ -420,6 +420,10 @@ const SCENARIOS: &[Scenario] = &[
         containers::a_namespace_that_loses_one_of_two_names_stays_decided,
     ),
     (
+        "containers/an-answer-decides-nothing-in-another-namespace",
+        containers::an_answer_decides_nothing_in_another_namespace,
+    ),
+    (
         "containers/the-packaged-service-sees-the-first-named-namespace",
         containers::the_packaged_service_sees_the_first_named_namespace,
     ),

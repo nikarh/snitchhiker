@@ -7,7 +7,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::daemon::Running;
-use crate::util::{check, run};
+use crate::util::{check, eventually, run};
+use snitchhiker_proto::v1;
 
 const IMAGE: &str = "snitchhiker-e2e/busybox";
 
@@ -700,6 +701,126 @@ pub fn a_namespace_that_loses_one_of_two_names_stays_decided() -> Result<(), Str
         !again.is_empty() && threads.lines().count() == 1,
         "a namespace made again under the same name isn't decided inside, or the first wasn't let go",
         &format!("queues: {again}\nthreads:\n{threads}"),
+    )
+}
+
+/// Whether a queue is bound in the named namespace `name`: its table lets everything pass without one.
+fn queue_bound(name: &str) -> bool {
+    in_namespace(name, &["cat", "/proc/net/netfilter/nfnetlink_queue"])
+        .is_ok_and(|queues| !queues.is_empty())
+}
+
+/// Whether the daemon decides inside the named namespace `name`: its table goes in after its queue.
+fn decided_inside(name: &str) -> bool {
+    queue_bound(name)
+        && in_namespace(name, &["nft", "list", "table", "inet", "snitchhiker"]).is_ok()
+}
+
+fn in_namespace(name: &str, command: &[&str]) -> Result<String, String> {
+    run("ip", &[&["netns", "exec", name], command].concat())
+}
+
+/// A new named namespace, once the daemon decides inside it.
+fn namespace(name: &str) -> Result<(), String> {
+    let _ = run("ip", &["netns", "del", name]);
+    run("ip", &["netns", "add", name])?;
+    in_namespace(name, &["ip", "link", "set", "lo", "up"])?;
+    check(
+        eventually(Duration::from_secs(10), || decided_inside(name)),
+        "the daemon doesn't decide inside the namespace",
+        name,
+    )
+}
+
+/// A prompt about a connection of a namespace that is gone, answered once another namespace is decided inside: the
+/// answer lets nothing through there, though each queue numbers its packets from 1.
+pub fn an_answer_decides_nothing_in_another_namespace() -> Result<(), String> {
+    const RECEIVED: &str = "/tmp/snitchhiker-datagram";
+    let daemon = Running::start(
+        "netns-answer",
+        "mode = \"enforce\"\nno_match = \"ask\"\nno_client = \"deny\"\non_timeout = \"deny\"\n",
+    )?;
+    let mut client = crate::prompts::listening()?;
+    let allow = |client: &mut snitchhiker_client::Client, id| {
+        client
+            .call(v1::request::Method::AnswerPrompt(v1::AnswerPrompt {
+                id,
+                action: v1::Action::Allow.into(),
+                duration: v1::Duration::Once.into(),
+                suggestion: 0,
+                conditions: None,
+                folder: None,
+            }))
+            .map_err(|e| format!("answering: {e}"))
+    };
+    let python = |name: &str, script: &str| {
+        Command::new("ip")
+            .args(["netns", "exec", name, "runuser", "-u", "mallory", "--"])
+            .args(["python3", "-c", script])
+            .spawn()
+            .map_err(|e| e.to_string())
+    };
+    // One datagram: the first packet of its namespace's queue.
+    let send = |name: &str, port: u16| {
+        python(
+            name,
+            &format!(
+                "import socket, time\ns = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\n\
+                 s.sendto(b'x', ('127.0.0.1', {port}))\ntime.sleep(20)"
+            ),
+        )
+    };
+    namespace("e2e-gone")?;
+    let mut first = send("e2e-gone", 9201)?;
+    let gone = crate::prompts::next_prompt(&mut client, 9201)?;
+    run("ip", &["netns", "del", "e2e-gone"])?;
+    let threads = format!(
+        "cat /proc/{}/task/*/comm | grep -q '^netns-[0-9]'",
+        daemon.pid()?
+    );
+    let let_go = eventually(Duration::from_secs(10), || {
+        run("sh", &["-c", &threads]).is_err()
+    });
+    namespace("e2e-next")?;
+    let _ = std::fs::remove_file(RECEIVED);
+    let mut receiver = python(
+        "e2e-next",
+        &format!(
+            "import socket\ns = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\ns.bind(('127.0.0.1', 9202))\n\
+             s.settimeout(20)\ns.recv(1)\nopen('{RECEIVED}', 'w').close()"
+        ),
+    )?;
+    let listens = eventually(Duration::from_secs(5), || {
+        in_namespace("e2e-next", &["ss", "-Huln", "sport = :9202"]).is_ok_and(|s| !s.is_empty())
+    });
+    let mut second = send("e2e-next", 9202)?;
+    let next = crate::prompts::next_prompt(&mut client, 9202)?;
+    allow(&mut client, gone.id)?;
+    let received = || std::path::Path::new(RECEIVED).exists();
+    let leaked = eventually(Duration::from_secs(1), received);
+    allow(&mut client, next.id)?;
+    let answered = eventually(Duration::from_secs(5), received);
+    for child in [&mut first, &mut second, &mut receiver] {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    let _ = std::fs::remove_file(RECEIVED);
+    run("ip", &["netns", "del", "e2e-next"])?;
+    drop(daemon);
+    check(
+        let_go && listens,
+        "the namespaces weren't as this scenario needs them",
+        &format!("the first let go: {let_go}, listening in the next: {listens}"),
+    )?;
+    check(
+        !leaked,
+        "an answer about one namespace let a packet through in another",
+        &format!("{gone:?}\n{next:?}"),
+    )?;
+    check(
+        answered,
+        "the answer about the packet itself didn't let it through",
+        &format!("{next:?}"),
     )
 }
 

@@ -10,7 +10,7 @@
 //! prompt, or by hand): what it holds is decided as the rules say.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -38,7 +38,7 @@ pub const MAX_EXES: usize = 16;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Held {
     /// Which of the broker's writers answers it: the daemon's queues first (0 for the first), then those of the
-    /// namespaces it manages.
+    /// namespaces it manages, each under a number of its own.
     pub queue: usize,
     pub id: u32,
 }
@@ -89,7 +89,10 @@ struct State {
 pub struct Broker {
     state: Mutex<State>,
     wake: Condvar,
-    writers: std::sync::RwLock<Vec<Option<Arc<Mutex<VerdictWriter>>>>>,
+    writers: std::sync::RwLock<HashMap<usize, Arc<Mutex<VerdictWriter>>>>,
+    /// The number of the next writer added. Never one used before: a prompt may still hold packets of a queue that is
+    /// gone, and every queue numbers its packets from 1.
+    next_writer: AtomicUsize,
     /// How long a prompt waits, in ms (the policy changes it while the daemon runs).
     timeout_ms: AtomicU64,
     next: AtomicU64,
@@ -115,10 +118,12 @@ impl Broker {
         Self {
             state: Mutex::new(State::default()),
             wake: Condvar::new(),
+            next_writer: AtomicUsize::new(writers.len()),
             writers: std::sync::RwLock::new(
                 writers
                     .into_iter()
-                    .map(|w| Some(Arc::new(Mutex::new(w))))
+                    .map(|w| Arc::new(Mutex::new(w)))
+                    .enumerate()
                     .collect(),
             ),
             timeout_ms: AtomicU64::new(u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX)),
@@ -128,29 +133,20 @@ impl Broker {
 
     /// Adds the writer of another queue (a managed namespace's); the index its packets are held under.
     pub fn add_writer(&self, writer: VerdictWriter) -> usize {
-        let mut writers = self.writers.write().unwrap_or_else(PoisonError::into_inner);
-        let writer = Some(Arc::new(Mutex::new(writer)));
-        if let Some(free) = writers.iter().position(Option::is_none) {
-            if let Some(slot) = writers.get_mut(free) {
-                *slot = writer;
-            }
-            free
-        } else {
-            writers.push(writer);
-            writers.len() - 1
-        }
+        let index = self.next_writer.fetch_add(1, Ordering::Relaxed);
+        self.writers
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(index, Arc::new(Mutex::new(writer)));
+        index
     }
 
     /// Removes a writer [`Broker::add_writer`] added (its queue is gone: its packets with it).
     pub fn remove_writer(&self, index: usize) {
-        if let Some(slot) = self
-            .writers
+        self.writers
             .write()
             .unwrap_or_else(PoisonError::into_inner)
-            .get_mut(index)
-        {
-            *slot = None;
-        }
+            .remove(&index);
     }
 
     /// How long prompts opened from now on wait.
@@ -354,9 +350,8 @@ impl Broker {
                 .writers
                 .read()
                 .unwrap_or_else(PoisonError::into_inner)
-                .get(held.queue)
+                .get(&held.queue)
                 .cloned()
-                .flatten()
             else {
                 continue;
             };
