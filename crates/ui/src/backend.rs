@@ -10,6 +10,7 @@ use std::time::Duration;
 use snitchhiker_client::{Client, Error as ClientError};
 use snitchhiker_proto::columns::{EventBlock, EventRow};
 
+use crate::activation::Token;
 use crate::history::History;
 use snitchhiker_proto::v1;
 
@@ -169,12 +170,12 @@ pub enum Update {
     CacheSize(Option<u64>),
     /// A request failed; for the user.
     Failed(String),
-    /// A prompt's notification was clicked: show the prompts.
-    ShowPrompts,
+    /// A prompt's notification was clicked: show the prompts. With the click's activation token, as the next two.
+    ShowPrompts(Option<Token>),
     /// An alert's notification was clicked: show the alerts.
-    ShowAlerts,
+    ShowAlerts(Option<Token>),
     /// A proposal's notification was clicked: show the proposals.
-    ShowProposals,
+    ShowProposals(Option<Token>),
     /// Agents' newest proposals.
     Proposals(Vec<v1::Proposal>),
     /// A proposal made or changed.

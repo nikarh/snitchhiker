@@ -8,6 +8,7 @@ use snitchhiker_core::query::{EventFilter, EventView};
 use snitchhiker_proto::columns::EventRow;
 use snitchhiker_proto::v1;
 
+use crate::activation::Token;
 use crate::backend::Update;
 
 /// The events loaded, newest first, without duplicates (a resumed subscription may repeat some): all of them, or those
@@ -285,7 +286,7 @@ pub struct Model {
 }
 
 /// What an update changed, so only those views refresh.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Changed {
     Nothing,
     Events,
@@ -294,13 +295,13 @@ pub enum Changed {
     Status,
     /// The rules changed on the node: they are to be listed again.
     RulesOnNode,
-    /// The prompts are to be shown.
-    ShowPrompts,
+    /// The prompts are to be shown: a notification was clicked. With the click's activation token, as the other two.
+    ShowPrompts(Option<Token>),
     /// A paired device asks for an approval: the Devices page is to be shown, where it is approved.
     ShowApprovals,
     Connections,
     /// The alerts are to be shown.
-    ShowAlerts,
+    ShowAlerts(Option<Token>),
     /// An alert was raised: to notify.
     Alert,
     /// Alerts were acknowledged somewhere: list them again.
@@ -308,7 +309,7 @@ pub enum Changed {
     /// An agent made a proposal: to notify.
     Proposal(u64),
     /// The proposals are to be shown.
-    ShowProposals,
+    ShowProposals(Option<Token>),
 }
 
 impl Model {
@@ -529,9 +530,9 @@ impl Model {
             | Update::Pairing(_)
             | Update::Approval(_)
             | Update::ApprovalResolved(_)) => self.apply_proposal(update),
-            Update::ShowPrompts => Changed::ShowPrompts,
-            Update::ShowAlerts => Changed::ShowAlerts,
-            Update::ShowProposals => Changed::ShowProposals,
+            Update::ShowPrompts(token) => Changed::ShowPrompts(token),
+            Update::ShowAlerts(token) => Changed::ShowAlerts(token),
+            Update::ShowProposals(token) => Changed::ShowProposals(token),
             Update::Imported(result) => {
                 if let Err(error) = &result {
                     self.error = Some(error.clone());

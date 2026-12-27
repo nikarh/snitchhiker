@@ -3,25 +3,23 @@
 //! there is a tray icon from which the window can be opened again.
 
 use std::collections::HashSet;
-use std::time::Duration;
 
 use gpui::{
-    AnyWindowHandle, AppContext as _, Bounds, Context, Entity, SharedString, TitlebarOptions,
-    WeakEntity, WindowBounds, WindowHandle, WindowOptions, px, size,
+    AppContext as _, Bounds, Context, Entity, SharedString, TitlebarOptions, WeakEntity,
+    WindowBounds, WindowHandle, WindowOptions, px, size,
 };
-use gpui_component::{Root, WindowExt as _};
+use gpui_component::Root;
 
+use crate::activation::{self, Token};
 use crate::app::Page;
 use crate::backend::Target;
+use crate::instance::Show;
 use crate::model::Changed;
 use crate::node::Node;
 use crate::nodes::{Nodes, RemoteNode};
 use crate::shell::Shell;
 use crate::tray::{Click, Tray};
 use crate::views::prompt_window::{Key, Source};
-
-/// How long the compositor has to raise a window that asks for it, before a new window takes its place.
-const RAISE: Duration = Duration::from_millis(300);
 
 /// A node, as the window lists it.
 pub struct Entry {
@@ -50,11 +48,10 @@ pub struct Background {
 }
 
 impl Background {
-    /// Connects to the nodes and shows the tray icon. `shows` yields a sender each time the app is started again: the
-    /// sender is told whether the window opened.
+    /// Connects to the nodes and shows the tray icon. `shows` yields a request each time the app is started again.
     pub fn start(
         local: Target,
-        shows: async_channel::Receiver<async_channel::Sender<bool>>,
+        shows: async_channel::Receiver<Show>,
         cx: &mut gpui::App,
     ) -> Entity<Self> {
         let (tray, clicks) = crate::tray::start();
@@ -84,30 +81,30 @@ impl Background {
         .detach();
         let this = background.clone();
         cx.spawn(async move |cx| {
-            while let Ok(click) = clicks.recv().await {
-                cx.update(|cx| Self::clicked(&this, click, cx));
+            while let Ok((click, token)) = clicks.recv().await {
+                cx.update(|cx| Self::clicked(&this, click, token, cx));
             }
         })
         .detach();
         let this = background.clone();
         cx.spawn(async move |cx| {
-            while let Ok(opened) = shows.recv().await {
-                let _ = opened.try_send(cx.update(|cx| Self::open(&this, None, cx)));
+            while let Ok(Show { token, opened }) = shows.recv().await {
+                let _ = opened.try_send(cx.update(|cx| Self::open(&this, None, token, cx)));
             }
         })
         .detach();
         background
     }
 
-    fn clicked(this: &Entity<Self>, click: Click, cx: &mut gpui::App) {
+    fn clicked(this: &Entity<Self>, click: Click, token: Option<Token>, cx: &mut gpui::App) {
         match click {
             Click::Open => {
-                Self::open(this, None, cx);
+                Self::open(this, None, token, cx);
             }
             // Shows the prompt window, or the main window when no prompt waits.
             Click::Prompts => {
-                if !this.update(cx, Self::open_prompts) {
-                    Self::open(this, None, cx);
+                if !this.update(cx, |this, cx| this.open_prompts(token.clone(), cx)) {
+                    Self::open(this, None, token, cx);
                 }
             }
             Click::Quit => cx.quit(),
@@ -115,19 +112,17 @@ impl Background {
     }
 
     /// Opens the window, or raises it if it is open already. With a `place`, shows that page of that node (by index).
-    /// Returns whether the window is open.
-    pub fn open(this: &Entity<Self>, place: Option<(usize, Page)>, cx: &mut gpui::App) -> bool {
+    /// `token` is that of the click that asked for it, if any. Returns whether the window is open.
+    pub fn open(
+        this: &Entity<Self>,
+        place: Option<(usize, Page)>,
+        token: Option<Token>,
+        cx: &mut gpui::App,
+    ) -> bool {
         let open = this.read(cx).window.clone();
         let shell = match open {
-            Some((window, shell))
-                if raise(window, cx, {
-                    let this = this.clone();
-                    move |cx| Self::reopen(&this, cx)
-                }) =>
-            {
-                shell
-            }
-            _ => match Self::open_window(this, cx) {
+            Some((window, shell)) if raise(window, token.clone(), cx) => shell,
+            _ => match Self::open_window(this, token, cx) {
                 Some(shell) => shell,
                 None => return false,
             },
@@ -138,29 +133,11 @@ impl Background {
         true
     }
 
-    /// Replaces the open window with a new one that shows the same page. Does nothing while the "Add node" form is
-    /// open: what was typed in it would be lost.
-    fn reopen(this: &Entity<Self>, cx: &mut gpui::App) {
-        let Some((old, shell)) = this.read(cx).window.clone() else {
-            return;
-        };
-        if shell
-            .read_with(cx, |shell, _| shell.adding())
-            .unwrap_or(false)
-        {
-            return;
-        }
-        let place = shell.read_with(cx, Shell::place).ok();
-        let Some(shell) = Self::open_window(this, cx) else {
-            return;
-        };
-        if let Some((index, page)) = place.flatten() {
-            let _ = shell.update(cx, |shell, cx| shell.show(index, page, cx));
-        }
-        let _ = old.update(cx, |_, window, _| window.remove_window());
-    }
-
-    fn open_window(this: &Entity<Self>, cx: &mut gpui::App) -> Option<WeakEntity<Shell>> {
+    fn open_window(
+        this: &Entity<Self>,
+        token: Option<Token>,
+        cx: &mut gpui::App,
+    ) -> Option<WeakEntity<Shell>> {
         let bounds = Bounds::centered(None, size(px(1200.), px(780.)), cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -177,6 +154,7 @@ impl Background {
             .open_window(options, |window, cx| {
                 let shell = cx.new(|cx| Shell::new(this, window, cx));
                 opened = Some(shell.downgrade());
+                activation::activate_new(window, token);
                 cx.new(|cx| Root::new(shell, window, cx))
             })
             .ok()?;
@@ -256,28 +234,28 @@ impl Background {
             self.windowed.clear();
             let _ = window.update(cx, |_, window, _| window.remove_window());
         } else {
-            self.new_prompt_window(cx);
+            self.new_prompt_window(None, cx);
         }
     }
 
     /// Shows the prompts or the page that an update from a node asks for: one of its notifications was clicked, or a
     /// device waits for an approval.
     fn follow(&mut self, node: &Entity<Node>, changed: &Changed, cx: &mut Context<Self>) {
-        let page = match changed {
-            Changed::ShowPrompts => {
-                self.open_prompts(cx);
+        let (page, token) = match changed {
+            Changed::ShowPrompts(token) => {
+                self.open_prompts(token.clone(), cx);
                 return;
             }
-            Changed::ShowApprovals => Page::Devices,
-            Changed::ShowAlerts => Page::Alerts,
-            Changed::ShowProposals => Page::Proposals,
+            Changed::ShowApprovals => (Page::Devices, None),
+            Changed::ShowAlerts(token) => (Page::Alerts, token.clone()),
+            Changed::ShowProposals(token) => (Page::Proposals, token.clone()),
             _ => return,
         };
         if let Some(index) = self.nodes.iter().position(|entry| entry.node == *node) {
             // Opening the window reads this entity, which can't be read until this update is over.
             let this = cx.entity();
             cx.defer(move |cx| {
-                Self::open(&this, Some((index, page)), cx);
+                Self::open(&this, Some((index, page)), token, cx);
             });
         }
     }
@@ -306,26 +284,25 @@ impl Background {
     }
 
     /// Shows the prompt window when asked to (Prompts in the rail, the tray, a notification): raises it if it is open,
-    /// or opens it, even for prompts it was closed on. Returns whether the prompt window is open.
-    pub fn open_prompts(&mut self, cx: &mut Context<Self>) -> bool {
+    /// or opens it, even for prompts it was closed on. `token` is that of the click, if it was outside the app. Returns
+    /// whether the prompt window is open.
+    pub fn open_prompts(&mut self, token: Option<Token>, cx: &mut Context<Self>) -> bool {
         if self.waiting(cx).is_empty() {
             return false;
         }
-        let this = cx.weak_entity();
         if let Some(window) = self.prompt_window
-            && raise(window, cx, move |cx| {
-                let _ = this.update(cx, Self::new_prompt_window);
-            })
+            && raise(window, token.clone(), cx)
         {
             return true;
         }
-        self.new_prompt_window(cx)
+        self.new_prompt_window(token, cx)
     }
 
     /// Opens a new prompt window, which replaces the open one if there is one. Returns whether the new one opened.
-    fn new_prompt_window(&mut self, cx: &mut Context<Self>) -> bool {
+    fn new_prompt_window(&mut self, token: Option<Token>, cx: &mut Context<Self>) -> bool {
         let sources = self.sources(cx);
-        let Some(window) = crate::views::prompt_window::open(sources, self.prompt_window, cx)
+        let Some(window) =
+            crate::views::prompt_window::open(sources, self.prompt_window, token, cx)
         else {
             return false;
         };
@@ -363,39 +340,14 @@ impl Background {
             .iter()
             .any(|(key, notify)| *notify && !self.dismissed.contains(key));
         if new {
-            self.new_prompt_window(cx);
+            self.new_prompt_window(None, cx);
         }
     }
 }
 
 /// Asks for a window to be raised. Returns whether the window is open.
-///
-/// On Wayland the compositor may refuse to raise a window after a click on the tray or a notification (GNOME only says
-/// that the window is ready), but it usually puts a new window in front. If the window isn't active after [`RAISE`],
-/// `replace` is called to open a new one in its place, unless a dialog is open in the window: it would be lost.
-fn raise(
-    window: WindowHandle<Root>,
-    cx: &mut gpui::App,
-    replace: impl FnOnce(&mut gpui::App) + 'static,
-) -> bool {
-    if window
-        .update(cx, |_, window, _| window.activate_window())
-        .is_err()
-    {
-        return false;
-    }
-    cx.spawn(async move |cx| {
-        cx.background_executor().timer(RAISE).await;
-        cx.update(|cx| {
-            // Through the untyped handle: the typed one would borrow the root, which `has_active_dialog` reads.
-            let behind = AnyWindowHandle::from(window).update(cx, |_, window, cx| {
-                !window.is_window_active() && !window.has_active_dialog(cx)
-            });
-            if behind.unwrap_or(false) {
-                replace(cx);
-            }
-        });
-    })
-    .detach();
-    true
+fn raise(window: WindowHandle<Root>, token: Option<Token>, cx: &mut gpui::App) -> bool {
+    window
+        .update(cx, |_, window, _| activation::activate(window, token))
+        .is_ok()
 }

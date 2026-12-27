@@ -1,6 +1,6 @@
 //! The environment, scrubbed. The app runs setgid to the client group, and the kernel doesn't clean a set-id
 //! program's environment (only the dynamic loader ignores `LD_*`): whatever the user's session sets reaches it. So the
-//! app keeps only what it needs to reach the display and the session bus, and the locale, and drops everything else
+//! app keeps only what it needs to reach the display and the session bus and to raise its window, and the locale, and drops everything else
 //! (`FONTCONFIG_FILE`, `XDG_DATA_DIRS`, `GDK_*`, `RUST_LOG`, ...).
 //!
 //! Changing the environment of a running process isn't safe Rust (other threads may read it), so the app re-executes
@@ -19,6 +19,8 @@ const KEPT: &[&str] = &[
     "XDG_SESSION_TYPE",
     "XDG_CURRENT_DESKTOP",
     "DBUS_SESSION_BUS_ADDRESS",
+    // Opaque to the app, which only hands it to the compositor (see `activation`).
+    "XDG_ACTIVATION_TOKEN",
     "LANG",
     "LANGUAGE",
 ];
@@ -72,6 +74,7 @@ mod tests {
             "LANG",
             "LC_TIME",
             "DBUS_SESSION_BUS_ADDRESS",
+            "XDG_ACTIVATION_TOKEN",
         ])));
         for hostile in [
             "LD_PRELOAD",

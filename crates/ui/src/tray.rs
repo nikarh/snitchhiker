@@ -3,14 +3,15 @@
 //! when there are none) or the icon's menu ([`crate::menu`]). Without a tray (no `StatusNotifierWatcher`) there is
 //! simply no icon; the item registers with a tray that starts later.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 
 use futures_lite::StreamExt as _;
 use zbus::OwnedObjectPath;
 use zbus::object_server::SignalEmitter;
 
+use crate::activation::Token;
 use crate::menu::{self, Menu};
 
 /// What a click on the icon, or on an item of its menu, asks for.
@@ -21,6 +22,35 @@ pub enum Click {
     /// The prompts waiting, or the window when there are none.
     Prompts,
     Quit,
+}
+
+/// Where the clicks go, each with the activation token the tray handed over before it, if it does that.
+#[derive(Clone)]
+pub struct Clicks {
+    sender: async_channel::Sender<(Click, Option<Token>)>,
+    /// For the next click, on the icon or in its menu.
+    token: Arc<Mutex<Option<Token>>>,
+}
+
+impl Clicks {
+    pub fn new() -> (Self, async_channel::Receiver<(Click, Option<Token>)>) {
+        let (sender, clicked) = async_channel::unbounded();
+        let token = Arc::default();
+        (Self { sender, token }, clicked)
+    }
+
+    fn provide(&self, token: String) {
+        *self.token.lock().unwrap_or_else(PoisonError::into_inner) = Token::new(token);
+    }
+
+    pub async fn send(&self, click: Click) {
+        let token = self
+            .token
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        let _ = self.sender.send((click, token)).await;
+    }
 }
 
 /// What the item shows: how many prompts wait, and whether alerts are open.
@@ -73,7 +103,7 @@ impl Tray {
 
 struct Item {
     prompts: Arc<AtomicU32>,
-    clicks: async_channel::Sender<Click>,
+    clicks: Clicks,
 }
 
 /// Icons in sizes: (width, height, ARGB32 pixels).
@@ -86,7 +116,8 @@ const SIZES: [i32; 2] = [22, 32];
 
 // The protocol's properties and methods are methods of the item, constant or not.
 #[allow(clippy::unused_self, clippy::unnecessary_literal_bound)]
-#[zbus::interface(name = "org.kde.StatusNotifierItem")]
+// Calls are answered one after another (`spawn`): the token comes in a call before that of its click.
+#[zbus::interface(name = "org.kde.StatusNotifierItem", spawn = false)]
 impl Item {
     #[zbus(property)]
     fn category(&self) -> &str {
@@ -151,19 +182,24 @@ impl Item {
         OwnedObjectPath::try_from(menu::PATH).unwrap_or_default()
     }
 
+    /// Called before the click it is for.
+    fn provide_xdg_activation_token(&self, token: String) {
+        self.clicks.provide(token);
+    }
+
     async fn activate(&self, x: i32, y: i32) {
         let _ = (x, y);
-        let _ = self.clicks.send(Click::Prompts).await;
+        self.clicks.send(Click::Prompts).await;
     }
 
     async fn secondary_activate(&self, x: i32, y: i32) {
         let _ = (x, y);
-        let _ = self.clicks.send(Click::Prompts).await;
+        self.clicks.send(Click::Prompts).await;
     }
 
     async fn context_menu(&self, x: i32, y: i32) {
         let _ = (x, y);
-        let _ = self.clicks.send(Click::Prompts).await;
+        self.clicks.send(Click::Prompts).await;
     }
 
     fn scroll(&self, delta: i32, orientation: &str) {
@@ -205,8 +241,8 @@ fn title(count: u32) -> String {
 
 /// Starts the tray icon, one for all nodes, on a thread of its own. Clicks on the icon and its menu come out of the
 /// returned receiver.
-pub fn start() -> (Tray, async_channel::Receiver<Click>) {
-    let (clicks, clicked) = async_channel::unbounded();
+pub fn start() -> (Tray, async_channel::Receiver<(Click, Option<Token>)>) {
+    let (clicks, clicked) = Clicks::new();
     let (changed, incoming) = async_channel::unbounded();
     let tray = Tray {
         prompts: Arc::new(AtomicU32::new(0)),
@@ -231,7 +267,7 @@ const PATH: &str = "/StatusNotifierItem";
 
 async fn run(
     prompts: Arc<AtomicU32>,
-    clicks: async_channel::Sender<Click>,
+    clicks: Clicks,
     registered: &AtomicBool,
     changed: &async_channel::Receiver<()>,
 ) -> zbus::Result<()> {
@@ -402,6 +438,21 @@ fn in_shield(x: f32, y: f32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_token_goes_with_the_next_click_only() {
+        let (clicks, clicked) = Clicks::new();
+        clicks.provide("token".to_owned());
+        zbus::block_on(async {
+            clicks.send(Click::Open).await;
+            clicks.send(Click::Open).await;
+        });
+        assert_eq!(
+            clicked.try_recv(),
+            Ok((Click::Open, Token::new("token".to_owned())))
+        );
+        assert_eq!(clicked.try_recv(), Ok((Click::Open, None)));
+    }
 
     fn pixel(icon: &[u8], size: usize, x: usize, y: usize) -> [u8; 4] {
         let at = (y * size + x) * 4;

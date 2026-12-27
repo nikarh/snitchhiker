@@ -1278,8 +1278,9 @@ Every feature is available in both apps. The CLI covers what makes sense in a te
 - **Prompts:**
   - a separate small window, plus desktop notifications with actions (`org.freedesktop.Notifications`);
   - a tray icon with a pending count (StatusNotifierItem over zbus);
-  - Wayland does not allow focus stealing, so the window asks for activation (`xdg-activation`) and the notification
-    is the reliable path.
+  - Wayland does not allow focus stealing, so a window is raised with the activation token (`xdg-activation`) that the
+    tray, the notification server or the launcher hands over with the click. Without one the app only asks, and the
+    compositor usually marks the window at most.
 - **Tables:**
   - virtualized and sortable;
   - Shift/Ctrl selection semantics with unit tests on the selection model;
@@ -2388,6 +2389,9 @@ Early because the user's own coding agents benefit immediately. It needs the pro
 - [ ] An iOS app on the same Rust core.
 - [ ] Rule sharing between nodes: push a folder to several nodes, with tags and node matchers.
 - [ ] Android quick settings tile and widget.
+- [ ] Raise windows with GPUI's own `Window::activate_window_with_token` once a release has it
+      ([PR 899](https://github.com/zed-industries/gpui/pull/899)), and remove `submit` from
+      `crates/ui/src/activation.rs` with its unsafe code and its three dependencies.
 
 ---
 

@@ -105,21 +105,12 @@ impl Shell {
     fn open(node: Entity<Node>, window: &mut Window, cx: &mut Context<Self>) -> Entity<App> {
         let app = cx.new(|cx| App::new(node, window, cx));
         cx.subscribe(&app, |shell, _, _: &OpenPrompts, cx| {
-            shell.background.update(cx, Background::open_prompts);
+            shell
+                .background
+                .update(cx, |background, cx| background.open_prompts(None, cx));
         })
         .detach();
         app
-    }
-
-    /// Whether the form to add a node is open.
-    pub fn adding(&self) -> bool {
-        self.adding.is_some()
-    }
-
-    /// The node shown and its page.
-    pub fn place(&self, cx: &gpui::App) -> Option<(usize, Page)> {
-        let app = self.apps.get(self.current)?;
-        Some((self.current, app.read(cx).shown()))
     }
 
     /// Shows a page of a node.

@@ -226,10 +226,6 @@ impl App {
         cx.notify();
     }
 
-    pub fn shown(&self) -> Page {
-        self.page
-    }
-
     /// The node these pages show.
     pub fn node(&self) -> &Entity<Node> {
         &self.node

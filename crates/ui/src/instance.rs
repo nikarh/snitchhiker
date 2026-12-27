@@ -5,6 +5,8 @@ use std::time::Duration;
 
 use zbus::names::OwnedUniqueName;
 
+use crate::activation::Token;
+
 const NAME: &str = "io.github.nikarh.Snitchhiker";
 const PATH: &str = "/io/github/nikarh/Snitchhiker";
 
@@ -12,16 +14,29 @@ const PATH: &str = "/io/github/nikarh/Snitchhiker";
 /// doesn't keep another from starting.
 const PATIENCE: Duration = Duration::from_secs(3);
 
+/// The app was started again: its window is to be shown.
+pub struct Show {
+    /// What the launcher gave the new process, for the window to be raised.
+    pub token: Option<Token>,
+    /// To be told whether the window opened.
+    pub opened: async_channel::Sender<bool>,
+}
+
 struct Running {
-    shows: async_channel::Sender<async_channel::Sender<bool>>,
+    shows: async_channel::Sender<Show>,
 }
 
 #[zbus::interface(name = "io.github.nikarh.Snitchhiker")]
 impl Running {
-    /// Shows the window. Returns whether the window is open.
-    async fn show(&self) -> bool {
+    /// Shows the window, raised with the activation token of the new process (empty: it has none). Returns whether the
+    /// window is open.
+    async fn show(&self, token: String) -> bool {
         let (opened, answer) = async_channel::bounded(1);
-        self.shows.send(opened).await.is_ok() && answer.recv().await.unwrap_or(false)
+        let show = Show {
+            token: Token::new(token),
+            opened,
+        };
+        self.shows.send(show).await.is_ok() && answer.recv().await.unwrap_or(false)
     }
 }
 
@@ -30,18 +45,19 @@ impl Running {
     default_path = "/io/github/nikarh/Snitchhiker"
 )]
 trait Other {
-    fn show(&self) -> zbus::Result<bool>;
+    fn show(&self, token: &str) -> zbus::Result<bool>;
 }
 
 pub struct Instance {
-    /// Yields a sender each time the app is started again: the sender is to be told whether the window opened.
-    pub shows: async_channel::Receiver<async_channel::Sender<bool>>,
+    /// Yields a request each time the app is started again.
+    pub shows: async_channel::Receiver<Show>,
     /// Holds the name for as long as the app runs. None without a session bus.
     _connection: Option<zbus::Connection>,
 }
 
-/// Becomes the session's app. Returns None when another one already runs and has shown its window.
-pub fn claim() -> Option<Instance> {
+/// Becomes the session's app. Returns None when another one already runs and has shown its window, for which it is
+/// handed this process's activation token.
+pub fn claim(token: Option<&Token>) -> Option<Instance> {
     let (sender, shows) = async_channel::unbounded();
     zbus::block_on(async {
         let connection = zbus::connection::Builder::session()
@@ -56,7 +72,7 @@ pub fn claim() -> Option<Instance> {
                 .await;
             if matches!(claimed, Err(zbus::Error::NameTaken)) {
                 if let Some(other) = other(connection).await
-                    && shown_by(connection, other).await
+                    && shown_by(connection, other, token).await
                 {
                     return None;
                 }
@@ -89,13 +105,20 @@ async fn other(connection: &zbus::Connection) -> Option<OwnedUniqueName> {
 }
 
 /// Asks the app on the connection `other` to show its window. Returns whether it did.
-async fn shown_by(connection: &zbus::Connection, other: OwnedUniqueName) -> bool {
+async fn shown_by(
+    connection: &zbus::Connection,
+    other: OwnedUniqueName,
+    token: Option<&Token>,
+) -> bool {
     match OtherProxy::builder(connection)
         .destination(other)
         .build()
         .await
     {
-        Ok(other) => other.show().await.unwrap_or(false),
+        Ok(other) => other
+            .show(token.map_or("", Token::as_str))
+            .await
+            .unwrap_or(false),
         Err(_) => false,
     }
 }

@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use zbus::object_server::SignalEmitter;
 use zbus::{OwnedVariant, Variant};
 
-use crate::tray::Click;
+use crate::tray::{Click, Clicks};
 
 pub const PATH: &str = "/StatusNotifierItem/Menu";
 
@@ -26,13 +26,13 @@ type Layout = (i32, Properties, Vec<OwnedVariant>);
 
 pub struct Menu {
     prompts: Arc<AtomicU32>,
-    clicks: async_channel::Sender<Click>,
+    clicks: Clicks,
     /// The menu's version, raised at each change: a tray that keeps a copy can tell that its copy is old.
     revision: u32,
 }
 
 impl Menu {
-    pub fn new(prompts: Arc<AtomicU32>, clicks: async_channel::Sender<Click>) -> Self {
+    pub fn new(prompts: Arc<AtomicU32>, clicks: Clicks) -> Self {
         Self {
             prompts,
             clicks,
@@ -74,7 +74,7 @@ impl Menu {
             _ => return,
         };
         if event == "clicked" {
-            let _ = self.clicks.send(click).await;
+            self.clicks.send(click).await;
         }
     }
 }
@@ -225,9 +225,10 @@ impl Menu {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::activation::Token;
 
-    fn menu(prompts: u32) -> (Menu, async_channel::Receiver<Click>) {
-        let (clicks, clicked) = async_channel::unbounded();
+    fn menu(prompts: u32) -> (Menu, async_channel::Receiver<(Click, Option<Token>)>) {
+        let (clicks, clicked) = Clicks::new();
         (
             Menu::new(Arc::new(AtomicU32::new(prompts)), clicks),
             clicked,
@@ -267,7 +268,7 @@ mod tests {
             menu.clicked(SEPARATOR, "clicked").await;
             menu.clicked(PROMPTS, "clicked").await;
         });
-        assert_eq!(clicked.try_recv(), Ok(Click::Prompts));
+        assert_eq!(clicked.try_recv(), Ok((Click::Prompts, None)));
         assert!(clicked.try_recv().is_err());
     }
 }

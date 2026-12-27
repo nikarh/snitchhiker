@@ -13,6 +13,7 @@ use futures_lite::StreamExt as _;
 use snitchhiker_proto::v1;
 use zbus::Variant as Value;
 
+use crate::activation::Token;
 use crate::backend::{Request, Update};
 
 #[zbus::proxy(
@@ -38,6 +39,10 @@ trait Notifications {
 
     #[zbus(signal)]
     fn action_invoked(&self, id: u32, action_key: String) -> zbus::Result<()>;
+
+    /// Comes before the `ActionInvoked` it is for, from servers that support it.
+    #[zbus(signal)]
+    fn activation_token(&self, id: u32, activation_token: String) -> zbus::Result<()>;
 }
 
 /// What the app asks of the notifications.
@@ -159,6 +164,19 @@ async fn show_prompt(server: &NotificationsProxy<'_>, prompt: &v1::Prompt) -> zb
         .await
 }
 
+/// The activation token of the click on the notification `id`. The server sends it before the click, so it is there
+/// already if there is one. Those of clicks before (on other apps' notifications too) are of no use any more.
+async fn token_of(id: u32, tokens: &mut ActivationTokenStream) -> Option<Token> {
+    while let Some(Some(signal)) = futures_lite::future::poll_once(tokens.next()).await {
+        if let Ok(args) = signal.args()
+            && args.id == id
+        {
+            return Token::new(args.activation_token.clone());
+        }
+    }
+    None
+}
+
 async fn run(
     incoming: &async_channel::Receiver<Notice>,
     requests: &mpsc::Sender<Request>,
@@ -167,6 +185,7 @@ async fn run(
     let connection = zbus::Connection::session().await?;
     let server = NotificationsProxy::new(&connection).await?;
     let mut actions = server.receive_action_invoked().await?;
+    let mut tokens = server.receive_activation_token().await?;
     // notification id <-> prompt id
     let mut shown: HashMap<u32, u64> = HashMap::new();
     // notifications of alerts
@@ -193,6 +212,10 @@ async fn run(
             },
         )
         .await;
+        let token = match &next {
+            Next::Action(id, _) => token_of(*id, &mut tokens).await,
+            _ => None,
+        };
         match next {
             Next::Done => return Ok(()),
             Next::Notice(Notice::Show(prompt)) => {
@@ -227,10 +250,10 @@ async fn run(
                 }
             }
             Next::Action(id, _) if alerts.remove(&id) => {
-                let _ = updates.send(Update::ShowAlerts).await;
+                let _ = updates.send(Update::ShowAlerts(token)).await;
             }
             Next::Action(id, _) if proposals.remove(&id) => {
-                let _ = updates.send(Update::ShowProposals).await;
+                let _ = updates.send(Update::ShowProposals(token)).await;
             }
             Next::Notice(Notice::Proposal(proposal)) => {
                 proposals.insert(show_proposal(&server, &proposal).await?);
@@ -254,7 +277,7 @@ async fn run(
                         let _ = requests.send(answer(v1::Action::Deny));
                     }
                     _ => {
-                        let _ = updates.send(Update::ShowPrompts).await;
+                        let _ = updates.send(Update::ShowPrompts(token)).await;
                     }
                 }
             }

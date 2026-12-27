@@ -16,6 +16,7 @@ use gpui::{
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::{ActiveTheme as _, Disableable as _, Root, Sizable as _, h_flex, v_flex};
 
+use crate::activation::{self, Token};
 use crate::backend::Request;
 use crate::model::Model;
 use crate::views::ask::PromptCard;
@@ -48,10 +49,12 @@ const HEIGHT: f32 = 374.;
 const TITLE: &str = "Snitchhiker: a connection waits";
 
 /// Opens the prompt window for `sources`' prompts: an ordinary window, placed by the window manager. `previous` is the
-/// prompt window that the new one replaces, if any: what was chosen there is kept.
+/// prompt window that the new one replaces, if any: what was chosen there is kept. `token` is that of the click that
+/// asked for the window, if any.
 pub fn open(
     sources: Vec<Source>,
     previous: Option<gpui::WindowHandle<Root>>,
+    token: Option<Token>,
     cx: &mut gpui::App,
 ) -> Option<gpui::WindowHandle<Root>> {
     let previous = previous
@@ -76,6 +79,7 @@ pub fn open(
         ..WindowOptions::default()
     };
     cx.open_window(options, |window, cx| {
+        activation::activate_new(window, token);
         let view = cx.new(|cx| PromptWindow::new(sources, previous.as_ref(), window, cx));
         cx.new(|cx| Root::new(view, window, cx))
     })
