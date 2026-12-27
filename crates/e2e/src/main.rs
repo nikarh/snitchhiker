@@ -247,6 +247,10 @@ const SCENARIOS: &[Scenario] = &[
         daemon::rules_are_edited_in_bulk_and_linted,
     ),
     (
+        "daemon/clients-the-daemon-cant-accept-dont-fill-its-log",
+        daemon::clients_the_daemon_cant_accept_dont_fill_its_log,
+    ),
+    (
         "daemon/connections-are-listed-and-killed",
         daemon::connections_are_listed_and_killed,
     ),

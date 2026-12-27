@@ -183,6 +183,7 @@ pub fn listen(daemon: &Arc<Daemon>, path: &Path) -> std::io::Result<()> {
                     Ok(packets) => packets,
                     Err(error) => {
                         warn!(%error, "accepting the remote service");
+                        thread::sleep(crate::api::ACCEPT_AGAIN);
                         continue;
                     }
                 };
