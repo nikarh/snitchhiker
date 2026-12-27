@@ -242,6 +242,19 @@ impl Running {
         run("snitchhiker", args)
     }
 
+    /// Limits the daemon to `most` open files; returns the limit it had. Those it has open stay so.
+    pub fn limit_files(&self, most: &str) -> Result<String, String> {
+        let pid = self.child.as_ref().ok_or("not running")?.id().to_string();
+        let of = ["--pid", pid.as_str()];
+        let show = ["--nofile", "--raw", "--noheadings", "-o", "SOFT"];
+        let before = run("prlimit", &[&of[..], &show].concat())?;
+        run(
+            "prlimit",
+            &[&of[..], &[&format!("--nofile={most}:")]].concat(),
+        )?;
+        Ok(before.trim().to_owned())
+    }
+
     /// `snitchhikerd --config <its config> <args>`: the daemon's own commands (trust-client and the like).
     pub fn daemon_command(&self, args: &[&str]) -> Result<String, String> {
         let mut all = vec!["--config", self.config.as_str()];
@@ -938,6 +951,31 @@ pub fn changes_are_recorded_and_undone() -> Result<(), String> {
         "the undone rule isn't back in its folder",
         &found,
     )
+}
+
+/// Clients connect while the daemon has no file descriptor left for them: it waits between two tries to accept them
+/// rather than filling its log, and serves them once it can.
+pub fn clients_the_daemon_cant_accept_dont_fill_its_log() -> Result<(), String> {
+    let daemon = Running::start("accepting", "mode = \"enforce\"\nno_match = \"allow\"\n")?;
+    let limits = daemon.limit_files("3")?;
+    let clients = ["admin", "agent"].map(|name| {
+        std::os::unix::net::UnixStream::connect(format!("/run/snitchhiker/{name}.sock"))
+    });
+    thread::sleep(Duration::from_secs(3));
+    daemon.limit_files(&limits)?;
+    let connected = clients.iter().all(Result::is_ok);
+    drop(clients);
+    let failures = std::fs::read_to_string("/tmp/snitchhiker-daemon-test/accepting/daemon.log")
+        .map_err(|e| e.to_string())?
+        .matches("accepting a client")
+        .count();
+    let status = daemon.cli(&["status"]);
+    check(
+        connected && (1..20).contains(&failures),
+        "accepting clients didn't fail, or was tried again without a pause",
+        &format!("connected {connected}, {failures} failures logged in 3 seconds"),
+    )?;
+    status.map(|_| ())
 }
 
 /// A live connection is listed with its program, and killing it makes the program's next send fail.

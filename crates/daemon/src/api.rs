@@ -116,12 +116,16 @@ enum Access {
     Agent,
 }
 
+/// How long to wait after accepting failed: out of file descriptors, it fails at once until some are free.
+pub const ACCEPT_AGAIN: std::time::Duration = std::time::Duration::from_secs(1);
+
 fn accept(daemon: &Arc<Daemon>, listener: &UnixListener, access: &Access) {
     for stream in listener.incoming() {
         let stream = match stream {
             Ok(stream) => stream,
             Err(error) => {
                 warn!(%error, "accepting a client");
+                std::thread::sleep(ACCEPT_AGAIN);
                 continue;
             }
         };
