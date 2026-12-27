@@ -657,7 +657,9 @@ about the same moment.
 process holding `CAP_NET_ADMIN` in that namespace can delete our table there. Docker and Podman do not grant that
 capability by default. The daemon:
 
-- watches each managed namespace's tables through netlink and restores them, raising an alert on every tamper;
+- watches each managed namespace's tables through netlink and restores one that is deleted, raising an alert. Only
+  deletions are watched for: rules flushed or changed inside the table aren't noticed, there or on the host, where a
+  table replaced by another of the same name in one transaction isn't either;
 - flags containers started with `CAP_NET_ADMIN` or `--privileged` in the Containers & VMs view as "binary-level
   enforcement not guaranteed";
 - keeps the outer, container-level layer on the host side, which the container cannot reach.
