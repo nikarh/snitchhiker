@@ -364,6 +364,10 @@ const SCENARIOS: &[Scenario] = &[
         names::host_rules_match_resolved_names,
     ),
     (
+        "names/lost-answers-raise-an-alert",
+        names::lost_answers_raise_an_alert,
+    ),
+    (
         "names/unsolicited-answers-teach-nothing",
         names::unsolicited_answers_teach_nothing,
     ),

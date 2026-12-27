@@ -2490,19 +2490,48 @@ fn queue_event(shared: &Shared, event: Event) {
     }
 }
 
+/// The counters [`check_losses`] compares, as of its last check.
+#[derive(Default)]
+struct Losses {
+    /// Events the history couldn't keep, and those it kept as counts.
+    dropped: u64,
+    spilled: u64,
+    /// Packets the kernel dropped on the deciding queues, and on the one names are learned from.
+    queued: u64,
+    dns: u64,
+}
+
+impl Losses {
+    /// What was lost before the first check is no news.
+    fn new(config: &Config) -> Self {
+        Self {
+            queued: queue_drops(config.queue, config.queues),
+            dns: dns_drops(config),
+            ..Self::default()
+        }
+    }
+}
+
+/// Packets the kernel dropped on the queue names are learned from, if there is one.
+fn dns_drops(config: &Config) -> u64 {
+    config
+        .dns_queue()
+        .map_or(0, |number| queue_drops(number, 1))
+}
+
 /// Alerts about what the node lost since the last check: events the history couldn't keep, packets the kernel
 /// dropped.
-fn check_losses(shared: &Shared, store: &Store, seen: &mut (u64, u64, u64)) {
+fn check_losses(shared: &Shared, store: &Store, seen: &mut Losses) {
     let spilled = shared.spilled_events.load(Ordering::Relaxed);
-    if spilled > seen.2 {
+    if spilled > seen.spilled {
         // Not news: they are in the counts, as one connection of each kind in the history.
         info!(
-            connections = spilled - seen.2,
+            connections = spilled - seen.spilled,
             "a burst of connections was faster than the history: recorded as counts"
         );
     }
     let dropped = shared.dropped_events.load(Ordering::Relaxed);
-    if dropped > seen.0 {
+    if dropped > seen.dropped {
         crate::alerts::raise(
             shared,
             store,
@@ -2513,14 +2542,14 @@ fn check_losses(shared: &Shared, store: &Store, seen: &mut (u64, u64, u64)) {
                     "{} connections were decided but not kept in the history, not even in its counts: they came \
                      faster than the database could write them and were too varied to count, or the database \
                      failed to write them (the daemon's log says why).",
-                    dropped - seen.0
+                    dropped - seen.dropped
                 ),
                 rule: None,
             },
         );
     }
     let queued = queue_drops(shared.config.queue, shared.config.queues);
-    if queued > seen.1 {
+    if queued > seen.queued {
         crate::alerts::raise(
             shared,
             store,
@@ -2530,13 +2559,35 @@ fn check_losses(shared: &Shared, store: &Store, seen: &mut (u64, u64, u64)) {
                 body: format!(
                     "{} packets were dropped on the daemon's queues: they overflowed. New connections were refused \
                      while that lasted.",
-                    queued - seen.1
+                    queued - seen.queued
                 ),
                 rule: None,
             },
         );
     }
-    *seen = (dropped, queued.max(seen.1), spilled);
+    let dns = dns_drops(&shared.config);
+    if dns > seen.dns {
+        crate::alerts::raise(
+            shared,
+            store,
+            &crate::alerts::NewAlert {
+                kind: "queue_overflow",
+                title: "The kernel dropped DNS answers".to_owned(),
+                body: format!(
+                    "{} DNS answers were dropped on the daemon's queue: it overflowed. Programs usually ask again; \
+                     until then the names of new connections may be missing, and rules on them don't match.",
+                    dns - seen.dns
+                ),
+                rule: None,
+            },
+        );
+    }
+    *seen = Losses {
+        dropped,
+        spilled,
+        queued: queued.max(seen.queued),
+        dns: dns.max(seen.dns),
+    };
 }
 
 /// Names the events decided without one, when a name for their address has come since; those still without one and
@@ -2650,7 +2701,7 @@ fn write_loop(shared: &Shared, store: &crate::locked::Locked, events: &Receiver<
     let mut engine = crate::alerts::Engine::default();
     let mut rules_seen = u64::MAX;
     let mut last_loss_check = Instant::now();
-    let mut losses = (0, queue_drops(shared.config.queue, shared.config.queues), 0);
+    let mut losses = Losses::new(&shared.config);
     // What the spill counted, taken each turn; its capacity goes back to the spill.
     let mut spilled: Vec<(Event, u64)> = Vec::with_capacity(crate::spill::KINDS);
     let mut repeats: Vec<u64> = Vec::with_capacity(crate::spill::KINDS);
