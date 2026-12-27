@@ -360,6 +360,10 @@ const SCENARIOS: &[Scenario] = &[
         containers::a_rootful_podman_container_is_decided_by_its_program,
     ),
     (
+        "containers/a-container-podman-couldnt-name-is-named-later",
+        containers::a_container_podman_couldnt_name_is_named_later,
+    ),
+    (
         "containers/a-rootless-podman-container-is-decided-inside-its-namespace",
         containers::a_rootless_podman_container_is_decided_inside_its_namespace,
     ),
