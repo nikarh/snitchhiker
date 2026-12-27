@@ -6,14 +6,15 @@
 //! - Podman: its own state, the SQLite database it keeps (rootful in `/var/lib/containers/storage`, rootless in the
 //!   user's home), read-only: no socket needs to run.
 //!
-//! Looked up once per container (by cgroup id), on its first connection, and kept while it runs.
+//! Looked up once per container (by cgroup id), on its first connection, and kept while it runs; again after a while if
+//! something couldn't be read.
 
 use std::collections::HashMap;
 use std::io::{Read as _, Write as _};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use snitchhiker_core::context::Container;
 use tracing::debug;
@@ -21,6 +22,9 @@ use tracing::debug;
 const DOCKER_SOCKET: &str = "/run/docker.sock";
 /// A lookup holds the first packet of a container's first connection: it must be quick, or give up.
 const TIMEOUT: Duration = Duration::from_millis(500);
+/// How long to do without what a lookup couldn't find out (the runtime's database was busy, say): each may take as long
+/// as [`TIMEOUT`].
+const AGAIN: Duration = Duration::from_secs(5);
 /// Containers remembered; past this many, the cache starts again (containers come and go).
 const CAPACITY: usize = 4096;
 
@@ -117,8 +121,35 @@ pub struct VmFound {
     pub pid: u32,
 }
 
-/// What was found for a key: a container, or that there is none.
-type Found<K> = Mutex<HashMap<K, Option<Arc<Identified>>>>;
+/// What was found for each key.
+type Found<K> = Mutex<HashMap<K, Known>>;
+
+/// What was found: a container, or that there is none.
+#[derive(Debug, Clone)]
+struct Known {
+    found: Option<Arc<Identified>>,
+    /// Something couldn't be read: when to look again.
+    again: Option<Instant>,
+}
+
+impl Known {
+    fn new(found: Option<Arc<Identified>>, complete: bool) -> Self {
+        Self {
+            found,
+            again: (!complete).then(|| Instant::now() + AGAIN),
+        }
+    }
+
+    fn holds(&self) -> bool {
+        self.again.is_none_or(|at| Instant::now() < at)
+    }
+}
+
+/// Whether its runtime said what it is called (of the others, there is only the id).
+fn is_described(found: &Identified) -> bool {
+    !found.container.name.is_empty()
+        || !matches!(found.container.runtime.as_str(), "docker" | "podman")
+}
 
 /// The containers looked up, by cgroup id; and the containers user-mode network helpers serve, by helper process
 /// (pid and start time).
@@ -133,38 +164,54 @@ pub struct Contexts {
 impl Contexts {
     /// Forgets container `id` (it was renamed or removed): its next connection is described as it is then.
     pub fn forget(&self, id: &str) {
-        let gone = |found: &Option<Arc<Identified>>| {
-            found.as_ref().is_some_and(|f| {
+        let gone = |known: &Known| {
+            known.found.as_ref().is_some_and(|f| {
                 !f.container.id.is_empty() && id.starts_with(f.container.id.as_str())
             })
         };
         self.containers
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .retain(|_, found| !gone(found));
+            .retain(|_, known| !gone(known));
         self.helpers
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .retain(|_, found| !gone(found));
+            .retain(|_, known| !gone(known));
     }
 
     /// The container process `pid` (in cgroup `cgroup`) runs in, if it runs in one that can be named.
     pub fn container(&self, pid: u32, cgroup: u64) -> Option<Arc<Identified>> {
-        if let Some(known) = self
+        self.container_of(pid, cgroup, || {
+            std::fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()
+        })
+    }
+
+    /// [`Contexts::container`], the process's `/proc/<pid>/cgroup` read by `read`.
+    fn container_of(
+        &self,
+        pid: u32,
+        cgroup: u64,
+        read: impl FnOnce() -> Option<String>,
+    ) -> Option<Arc<Identified>> {
+        let known = self
             .containers
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get(&cgroup)
+            .cloned();
+        if let Some(known) = &known
+            && known.holds()
         {
-            return known.clone();
+            return known.found.clone();
         }
-        let found = std::fs::read_to_string(format!("/proc/{pid}/cgroup"))
-            .ok()
-            .and_then(|text| {
-                // cgroup v2: one line, `0::<path>`.
-                text.lines()
-                    .find_map(|line| line.strip_prefix("0::").and_then(named))
-            })
+        // Not remembered when it can't be read (the process ended meanwhile): that says nothing of the others in there.
+        let Some(text) = read() else {
+            return known.and_then(|k| k.found);
+        };
+        // cgroup v2: one line, `0::<path>`.
+        let found = text
+            .lines()
+            .find_map(|line| line.strip_prefix("0::").and_then(named))
             .map(|named| {
                 let mut container = describe(named);
                 container.net_admin = has_net_admin(pid);
@@ -181,7 +228,8 @@ impl Contexts {
         if containers.len() >= CAPACITY {
             containers.clear();
         }
-        containers.insert(cgroup, found.clone());
+        let complete = found.as_deref().is_none_or(is_described);
+        containers.insert(cgroup, Known::new(found.clone(), complete));
         found
     }
 }
@@ -196,9 +244,13 @@ impl Contexts {
             return None;
         }
         let mut helpers = self.helpers.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(known) = helpers.get(&(helper, start)) {
-            return known.clone();
+        let known = helpers.get(&(helper, start));
+        if let Some(known) = known
+            && known.holds()
+        {
+            return known.found.clone();
         }
+        let before = known.and_then(|k| k.found.clone());
         let found = served_namespace(helper).and_then(|inode| {
             let (pid, named) = container_in_namespace(inode)?;
             let mut container = describe(named);
@@ -210,10 +262,12 @@ impl Contexts {
                 served: Some((pid, inode)),
             }))
         });
+        let complete = found.as_deref().is_some_and(is_described);
+        let found = found.or(before);
         if helpers.len() >= CAPACITY {
             helpers.clear();
         }
-        helpers.insert((helper, start), found.clone());
+        helpers.insert((helper, start), Known::new(found.clone(), complete));
         found
     }
 }
@@ -696,6 +750,38 @@ mod tests {
     use super::*;
 
     const ID: &str = "0133794d05ab40d47d94868c4fb19a4d610f6c97e3ee0c5ee5fcf8aa21c03ea9";
+
+    #[test]
+    fn a_process_that_ended_doesnt_leave_its_container_unnamed() {
+        let contexts = Contexts::default();
+        assert!(contexts.container_of(0, 7, || None).is_none());
+        let id = "a".repeat(64);
+        let found = contexts.container_of(0, 7, || Some(format!("0::/crio-{id}.scope\n")));
+        assert_eq!(found.map(|f| f.container.id.clone()), Some(id));
+        // Remembered from then on.
+        assert!(contexts.container_of(0, 7, || None).is_some());
+    }
+
+    #[test]
+    fn a_container_its_runtime_said_nothing_of_is_looked_up_again() {
+        let contexts = Contexts::default();
+        let count = std::cell::Cell::new(0);
+        // No runtime knows this one.
+        let read = || {
+            count.set(count.get() + 1);
+            Some(format!("0::/docker-{}.scope\n", "a".repeat(64)))
+        };
+        let nameless = |found: Option<Arc<Identified>>| found.is_some_and(|f| !is_described(&f));
+        assert!(nameless(contexts.container_of(0, 7, read)));
+        assert!(nameless(contexts.container_of(0, 7, read)));
+        assert_eq!(count.get(), 1, "not with each connection");
+        if let Some(known) = contexts.containers.lock().unwrap().get_mut(&7) {
+            known.again = Some(Instant::now());
+        }
+        assert!(nameless(contexts.container_of(0, 7, || None)));
+        assert!(nameless(contexts.container_of(0, 7, read)));
+        assert_eq!(count.get(), 2);
+    }
 
     #[test]
     fn cgroups_name_their_containers() {

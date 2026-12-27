@@ -2,7 +2,7 @@
 //! images are made here from the distribution's static busybox: nothing is pulled from a registry.
 
 use std::os::unix::process::CommandExt as _;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -383,6 +383,81 @@ pub fn a_rootful_podman_container_is_decided_by_its_program() -> Result<(), Stri
             .any(|l| l.contains(" allow ") && l.contains("[podman e2e-rootful] /bin/busybox")),
         "the rootful container wasn't decided by its name and program",
         &rootful.join("\n"),
+    )
+}
+
+/// Podman's database is locked when a container makes its first connection, so the daemon can't tell the container's
+/// name: it looks again once it can, and a rule on the name holds then.
+pub fn a_container_podman_couldnt_name_is_named_later() -> Result<(), String> {
+    podman()?;
+    let _ = run("podman", &["rm", "-f", "-t", "0", "e2e-rootful"]);
+    // It connects again and again: podman itself has to wait for the lock too.
+    let script = format!("while sleep 1; do {WGET} http://203.0.113.90:8091/; done");
+    run(
+        "podman",
+        &[
+            "run",
+            "-d",
+            "--name",
+            "e2e-rootful",
+            IMAGE,
+            "sh",
+            "-c",
+            &script,
+        ],
+    )?;
+    let mut lock = Command::new("python3")
+        .args([
+            "-c",
+            "import sqlite3, sys\n\
+             db = sqlite3.connect('/var/lib/containers/storage/db.sql', isolation_level=None, timeout=10)\n\
+             db.execute('BEGIN EXCLUSIVE')\nprint('locked', flush=True)\nsys.stdin.read()",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    let mut locked = String::new();
+    std::io::BufRead::read_line(
+        &mut std::io::BufReader::new(lock.stdout.take().ok_or("no stdout")?),
+        &mut locked,
+    )
+    .map_err(|e| e.to_string())?;
+    let daemon = Running::start(
+        "containers-busy",
+        "mode = \"enforce\"\nno_match = \"deny\"\n",
+    )?;
+    podman_rules(&daemon)?;
+    let mut found = Vec::new();
+    let mut until = |wait: u64, what: &str| {
+        let deadline = Instant::now() + Duration::from_secs(wait);
+        loop {
+            found = decisions(&daemon, "203.0.113.90:8091").unwrap_or_default();
+            let seen = found.iter().any(|l| l.contains(what));
+            if seen || Instant::now() > deadline {
+                return seen;
+            }
+            thread::sleep(Duration::from_millis(200));
+        }
+    };
+    let nameless = until(15, " [podman ] ");
+    // Ends with its input, and the lock with it.
+    drop(lock.stdin.take());
+    let _ = lock.wait();
+    let named = until(15, "[podman e2e-rootful] ");
+    let _ = run("podman", &["rm", "-f", "-t", "0", "e2e-rootful"]);
+    check(
+        locked.trim() == "locked" && nameless,
+        "the container was named, or not seen, with podman's database locked",
+        &found.join("\n"),
+    )?;
+    check(
+        named
+            && found
+                .iter()
+                .any(|l| l.contains(" allow ") && l.contains("[podman e2e-rootful] ")),
+        "the container has no name after podman's database was free again",
+        &found.join("\n"),
     )
 }
 
