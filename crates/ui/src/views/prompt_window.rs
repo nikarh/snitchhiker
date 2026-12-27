@@ -28,8 +28,9 @@ pub struct Source {
     pub requests: mpsc::Sender<Request>,
 }
 
-/// A prompt in the queue: its node (by index) and id.
-pub type Key = (usize, u64);
+/// A prompt in the queue: its node and its id. The node is identified by its model, as an index would change when nodes
+/// are removed.
+pub type Key = (gpui::EntityId, u64);
 
 pub struct PromptWindow {
     sources: Vec<Source>,
@@ -39,13 +40,23 @@ pub struct PromptWindow {
     current: Option<Key>,
 }
 
-/// The window's size at first: room for a card with its fields on one line. It can be resized; what doesn't fit
-/// scrolls.
+/// The window's initial size: room for a card with its fields on one line, below the title bar that the app draws on
+/// some desktops (see [`crate::views::title_bar`]). The window can be resized; what doesn't fit scrolls.
 const WIDTH: f32 = 660.;
-const HEIGHT: f32 = 340.;
+const HEIGHT: f32 = 374.;
 
-/// Opens the prompt window for `sources`' prompts: an ordinary window, placed by the window manager.
-pub fn open(sources: Vec<Source>, cx: &mut gpui::App) -> Option<gpui::WindowHandle<Root>> {
+const TITLE: &str = "Snitchhiker: a connection waits";
+
+/// Opens the prompt window for `sources`' prompts: an ordinary window, placed by the window manager. `previous` is the
+/// prompt window that the new one replaces, if any: what was chosen there is kept.
+pub fn open(
+    sources: Vec<Source>,
+    previous: Option<gpui::WindowHandle<Root>>,
+    cx: &mut gpui::App,
+) -> Option<gpui::WindowHandle<Root>> {
+    let previous = previous
+        .and_then(|window| window.read(cx).ok())
+        .and_then(|root| root.view().clone().downcast::<PromptWindow>().ok());
     let options = WindowOptions {
         // Centred where the platform lets an app say (X11); on Wayland the compositor places it.
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
@@ -55,7 +66,7 @@ pub fn open(sources: Vec<Source>, cx: &mut gpui::App) -> Option<gpui::WindowHand
         ))),
         window_min_size: Some(size(px(420.), px(260.))),
         titlebar: Some(gpui::TitlebarOptions {
-            title: Some("Snitchhiker: a connection waits".into()),
+            title: Some(TITLE.into()),
             ..gpui::TitlebarOptions::default()
         }),
         focus: false,
@@ -65,24 +76,36 @@ pub fn open(sources: Vec<Source>, cx: &mut gpui::App) -> Option<gpui::WindowHand
         ..WindowOptions::default()
     };
     cx.open_window(options, |window, cx| {
-        let view = cx.new(|cx| PromptWindow::new(sources, window, cx));
+        let view = cx.new(|cx| PromptWindow::new(sources, previous.as_ref(), window, cx));
         cx.new(|cx| Root::new(view, window, cx))
     })
     .ok()
 }
 
 impl PromptWindow {
-    fn new(sources: Vec<Source>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(
+        sources: Vec<Source>,
+        previous: Option<&Entity<Self>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         for source in &sources {
             cx.observe_in(&source.model, window, |this, _, window, cx| {
                 this.sync(window, cx);
             })
             .detach();
         }
+        let (cards, current) = previous.map_or_else(Default::default, |previous| {
+            let previous = previous.read(cx);
+            (previous.cards.clone(), previous.current)
+        });
+        for (_, card) in &cards {
+            card.update(cx, |card, _| card.moved());
+        }
         let mut this = Self {
             sources,
-            cards: Vec::new(),
-            current: None,
+            cards,
+            current,
         };
         this.sync(window, cx);
         this
@@ -91,9 +114,9 @@ impl PromptWindow {
     /// Follows the nodes' prompts: cards for new ones, down with those answered; the window closes when none waits.
     fn sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let mut waiting: Vec<(Key, snitchhiker_proto::v1::Prompt)> = Vec::new();
-        for (index, source) in self.sources.iter().enumerate() {
+        for source in &self.sources {
             for (id, prompt) in &source.model.read(cx).prompts {
-                waiting.push(((index, *id), prompt.clone()));
+                waiting.push(((source.model.entity_id(), *id), prompt.clone()));
             }
         }
         let before = self.cards.len();
@@ -101,14 +124,17 @@ impl PromptWindow {
             .retain(|(key, _)| waiting.iter().any(|(k, _)| k == key));
         let several = self.sources.len() > 1;
         for (key, prompt) in waiting {
-            if let Some((_, card)) = self.cards.iter().find(|(k, _)| *k == key) {
-                card.update(cx, |card, cx| card.set_prompt(prompt, cx));
-                continue;
-            }
-            let Some(source) = self.sources.get(key.0) else {
+            let Some(source) = self.sources.iter().find(|s| s.model.entity_id() == key.0) else {
                 continue;
             };
             let node = several.then(|| source.name.clone());
+            if let Some((_, card)) = self.cards.iter().find(|(k, _)| *k == key) {
+                card.update(cx, |card, cx| {
+                    card.set_node(node);
+                    card.set_prompt(prompt, cx);
+                });
+                continue;
+            }
             let requests = source.requests.clone();
             let card = cx.new(|cx| PromptCard::new(prompt, node, requests, cx));
             self.cards.push((key, card));
@@ -154,7 +180,7 @@ impl PromptWindow {
 }
 
 impl Render for PromptWindow {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let at = self
             .cards
@@ -167,6 +193,7 @@ impl Render for PromptWindow {
             .size_full()
             .bg(theme.background)
             .text_color(theme.foreground)
+            .children(crate::views::title_bar::title_bar(TITLE, window, cx))
             .child(
                 div()
                     .id("prompt-window")
