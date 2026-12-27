@@ -28,4 +28,4 @@ snitchhiker-proto = { version = "0.1.0", path = "../proto" }
 snitchhiker-remote = { version = "0.1.0", path = "../remote" }
 wayland-client = "0.31.15"
 wayland-protocols-wlr = { version = "0.3.12", features = ["client"] }
-zbus = "6.3.0"
+zbus = "6.9.0"
