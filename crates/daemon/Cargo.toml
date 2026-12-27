@@ -46,7 +46,7 @@ thiserror = "2.0.21"
 toml = "1.2.1"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt"] }
-zbus = "6.3.0"
+zbus = "6.9.0"
 zbus_polkit = "7.1.0"
 
 [[bench]]
