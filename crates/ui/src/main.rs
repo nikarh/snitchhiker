@@ -1,6 +1,7 @@
 //! `snitchhiker-ui`: Snitchhiker's desktop app. It is installed setgid to the client group, which is what lets it
 //! connect to the daemon's client socket; see the security documentation.
 
+mod activation;
 mod app;
 mod backend;
 mod background;
@@ -53,12 +54,16 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     let local = backend::Target::Local(PathBuf::from(snitchhiker_client::CLIENT_SOCKET));
+    // Before the platform, which takes the token out of the environment for the first window. The platform is made
+    // before `claim`, which starts threads: changing the environment isn't safe with those running.
+    let token = activation::Token::of_launcher();
+    let application = gpui_platform::application();
     // If the app is already running, the running app shows its window and this process ends.
-    let Some(instance) = instance::claim() else {
+    let Some(instance) = instance::claim(token.as_ref()) else {
         return ExitCode::SUCCESS;
     };
     // The components' icons.
-    gpui_platform::application()
+    application
         .with_assets(gpui_kit_assets::AllAssets)
         // The app stays in the tray when its window closes: `background` decides when to quit.
         .with_quit_mode(QuitMode::Explicit)
@@ -68,7 +73,7 @@ fn main() -> ExitCode {
             views::ask::bind_keys(cx);
             theme::install(cx);
             let background = Background::start(local, instance.shows.clone(), cx);
-            if !Background::open(&background, None, cx) {
+            if !Background::open(&background, None, None, cx) {
                 let _ = std::io::Write::write_all(
                     &mut std::io::stderr(),
                     b"snitchhiker-ui: the window couldn't be opened\n",

@@ -39,10 +39,14 @@ over a million events.
 `unsafe_code` is denied workspace-wide. Where it is unavoidable, allow it on the smallest item with
 `#[expect(unsafe_code, reason = "...")]` and a `// SAFETY:` comment, and list the place here:
 
-- (none yet)
+- `crates/ui/src/activation.rs`, `submit`: a window is raised with an activation token from outside the app over GPUI's
+  own Wayland connection, as GPUI has no call that takes one. Temporary: see "Dependencies".
 
 ## Dependencies
 
 - `site/package.json` `overrides` force fixed versions of vulnerable transitive dependencies whose dependents
   haven't caught up yet (css-select and css-what under svgo). Drop an override once the dependent requires a fixed
   version itself.
+- `crates/ui`'s `wayland-client`, `wayland-protocols` and `raw-window-handle` are only there for `submit` in
+  `crates/ui/src/activation.rs`, and in the major versions GPUI uses. Drop them, and the unsafe code there, once GPUI has a
+  release with `Window::activate_window_with_token` (https://github.com/zed-industries/gpui/pull/899).
