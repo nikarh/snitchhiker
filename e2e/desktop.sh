@@ -183,6 +183,48 @@ else
   fail tray-shows-waiting-prompts "the tray item didn't register, or didn't ask for attention" "${out}"
 fi
 
+# 4b. The tray goes away while the app is only in it, as on GNOME when the screen is locked: the app stays when its prompt
+# window closes. Without a tray, closing the main window still ends it.
+SNITCHHIKER_UI_PROMPTS=1 ui "${shots}/tray-gone" '
+pkill -x curl || true
+for id in $(snitchhiker rules | awk "\$1 ~ /^[0-9]+\$/ {print \$1}"); do snitchhiker rules rm "$id" >/dev/null; done
+snitchhiker rules add allow --exe "glob:/usr/lib/systemd/**" --name "systemd" >/dev/null
+answer() { for id in $(snitchhiker prompts | awk "/^prompt [0-9]+:/ {sub(\":\", \"\", \$2); print \$2}"); do snitchhiker prompts answer "$id" deny --duration once >/dev/null 2>&1 || true; done; }
+windows() { session env SWAYSOCK="$(ls /run/user/$uid/sway-ipc.*.sock | tail -1)" swaymsg "$@"; }
+count() { windows -t get_tree | grep -c "\"app_id\": \"$1\"" || true; }
+app() { pgrep -u mallory -f ^/usr/bin/snitchhiker-ui >/dev/null && echo runs || echo ended; }
+bus=$(cat /run/user/$uid/bus-address)
+rm -f /tmp/tray.log && install -m 666 /dev/null /tmp/tray.log
+runuser -u mallory -- env DBUS_SESSION_BUS_ADDRESS=$bus /tmp/snitchhiker-e2e-ui --tray /tmp/tray.log </dev/null >/dev/null 2>&1 &
+sleep 2
+answer
+windows "[app_id=\"^snitchhiker$\"] kill" >/dev/null
+sleep 1
+echo "in the tray: $(app), windows $(count snitchhiker)" > /tmp/desktop-result.txt
+runuser -u mallory -- curl -s -m 20 http://198.51.100.11:8443 >/dev/null 2>&1 &
+sleep 2
+echo "asked: prompt windows $(count snitchhiker-prompt)" >> /tmp/desktop-result.txt
+pkill -f "snitchhiker-e2e-ui --tray" || true
+sleep 1
+answer
+sleep 2
+echo "tray gone: $(app), prompt windows $(count snitchhiker-prompt)" >> /tmp/desktop-result.txt
+runuser -u mallory -- env XDG_RUNTIME_DIR=/run/user/$uid WAYLAND_DISPLAY=wayland-1 DBUS_SESSION_BUS_ADDRESS=$bus /usr/bin/snitchhiker-ui </dev/null >/dev/null 2>&1 &
+sleep 4
+echo "started again: windows $(count snitchhiker)" >> /tmp/desktop-result.txt
+answer
+windows "[app_id=\"^snitchhiker$\"] kill" >/dev/null
+sleep 2
+echo "window closed: $(app)" >> /tmp/desktop-result.txt' "${ask}" >/dev/null 2>&1
+out=$(result)
+if grep -q 'in the tray: runs, windows 0' <<<"${out}" && grep -q 'asked: prompt windows 1' <<<"${out}" \
+  && grep -q 'tray gone: runs, prompt windows 0' <<<"${out}" && grep -q 'started again: windows 1' <<<"${out}" \
+  && grep -q 'window closed: ended' <<<"${out}"; then
+  pass the-app-outlives-its-tray
+else
+  fail the-app-outlives-its-tray "the app ended with its prompt window, or stayed without a window or a tray" "${out}"
+fi
+
 # 5. The session check: under the compositor, the virtual input and the window control it offers every client (sway does)
 # but no proxy; through a proxy of its socket, the proxy; under X11, X11.
 ui "${shots}/session" '
