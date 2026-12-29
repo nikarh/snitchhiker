@@ -137,13 +137,19 @@ fi
 ui "${shots}/notification" '
 pkill -x curl || true
 for id in $(snitchhiker rules | awk "\$1 ~ /^[0-9]+\$/ {print \$1}"); do snitchhiker rules rm "$id" >/dev/null; done
+last=$(snitchhiker events --limit 1 | awk "{print \$1}")
 runuser -u mallory -- curl -s -m 20 http://198.51.100.9:8443 >/dev/null 2>&1 &
-sleep 2
 bus=$(cat /run/user/$uid/bus-address)
-id=$(runuser -u mallory -- env DBUS_SESSION_BUS_ADDRESS=$bus makoctl list | grep -o "^Notification [0-9]*" | head -1 | grep -o "[0-9]*$")
-runuser -u mallory -- env DBUS_SESSION_BUS_ADDRESS=$bus makoctl invoke -n "$id" allow-once
-sleep 2
-{ snitchhiker rules; snitchhiker events --limit 3; } > /tmp/desktop-result.txt' "${ask}" >/dev/null 2>&1
+notifications() { runuser -u mallory -- env DBUS_SESSION_BUS_ADDRESS=$bus makoctl "$@"; }
+# The notification for curl, whatever else asks at the same time.
+asked() { id=$(notifications list | sed -n "s/^Notification \([0-9]*\): curl .*/\1/p" | head -1); [ -n "$id" ]; }
+until_true 15 asked
+notifications invoke -n "$id" allow-once
+# The events since then: an earlier one for the same address is no answer.
+events() { snitchhiker events --limit 10 | awk -v last="$last" "\$1 > last+0"; }
+decided() { events | grep -F 198.51.100.9 >/dev/null; }
+until_true 10 decided
+{ snitchhiker rules; events; } > /tmp/desktop-result.txt' "${ask}" >/dev/null 2>&1
 out=$(result)
 if grep -q "allow  uid 1001   /usr/bin/curl -> 198.51.100.9:8443" <<<"${out}" && ! grep -q "198.51.100.9" <<<"$(grep -v ' -> ' <<<"${out}")"; then
   pass notification-allows-once
@@ -205,8 +211,6 @@ state() {
   prompts=$(snitchhiker prompts 2>&1 | grep -v "^ " | tr "\n" ";") || true
   echo "$app, windows $(count snitchhiker), prompt windows $(count snitchhiker-prompt), waiting: ${prompts:-none}"
 }
-# until_true <command>: runs it until it succeeds, 60 seconds at most.
-until_true() { local end=$((SECONDS + 60)); until "$@"; do [ $SECONDS -lt $end ] || return 0; sleep 0.2; done; }
 # expect <step> <state> <command>: runs the command until the state begins as given (a pattern), 60 seconds at most, and
 # notes the last state seen.
 expect() {
@@ -231,12 +235,12 @@ rm -f /tmp/tray.log /tmp/signals.log && install -m 666 /dev/null /tmp/tray.log
 expect "at first" "runs, windows 1" true
 runuser -u mallory -- busctl --address="$bus" monitor --match "type=method_call,member=RegisterStatusNotifierItem" \
   --match "type=signal,member=NewStatus" </dev/null >/tmp/signals.log 2>&1 &
-until_true grep -q Monitoring /tmp/signals.log
+until_true 60 grep -q Monitoring /tmp/signals.log
 runuser -u mallory -- env DBUS_SESSION_BUS_ADDRESS=$bus /tmp/snitchhiker-e2e-ui --tray /tmp/tray.log </dev/null >/dev/null 2>&1 &
-until_true test -s /tmp/tray.log
+until_true 60 test -s /tmp/tray.log
 # The app tells its tray of a prompt only once it is done registering: from then on it knows that it has a tray.
 ask 8441
-until_true awk "/Member=RegisterStatusNotifierItem/ {asked = 1} /Member=NewStatus/ {told = asked} END {exit !told}" /tmp/signals.log
+until_true 60 awk "/Member=RegisterStatusNotifierItem/ {asked = 1} /Member=NewStatus/ {told = asked} END {exit !told}" /tmp/signals.log
 expect "with a tray" "runs, windows 1, prompt windows 1" true
 expect "answered" "runs, windows 1, prompt windows 0, waiting: none" drop
 expect "in the tray" "runs, windows 0, prompt windows 0" close
@@ -426,13 +430,16 @@ click 712 123
 type_text "café rule"
 click 712 278
 type_text "/usr/bin/curl"
+shot typed
 click 957 665
-sleep 1
+saved() { snitchhiker rules | grep "café rule" >/dev/null; }
+until_true 20 saved
 snitchhiker rules > /tmp/desktop-result.txt
 page events
 click 1225 89
-sleep 1
-session wl-paste -n | head -1 >> /tmp/desktop-result.txt' >/dev/null 2>&1
+copied() { session wl-paste -n | grep "^time," >/dev/null; }
+until_true 20 copied
+{ session wl-paste -n || true; } | head -1 >> /tmp/desktop-result.txt' >/dev/null 2>&1
 out=$(result)
 if grep -q "café rule" <<<"${out}" && grep -q "^time,action,program" <<<"${out}"; then
   pass text-and-clipboard

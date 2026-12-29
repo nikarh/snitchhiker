@@ -4,6 +4,8 @@
 use std::net::TcpListener;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -1947,28 +1949,44 @@ fn busy_history(dir: &str) -> Result<(), String> {
 }
 
 /// A burst of connections faster than the history can write is all in its counts: what its writer's queue has no
-/// room for is counted by kind, not lost. The database's write lock, held from outside for a while, makes any
-/// burst faster than the writer.
+/// room for is counted by kind, not lost. The database's write lock, held from outside until there are more than the
+/// queue takes, makes the burst faster than the writer. A machine too slow for that within the time the writer waits
+/// for the lock gets another try.
 pub fn a_burst_of_connections_is_counted() -> Result<(), String> {
-    use snitchhiker_daemon::store::{Dimension, HOUR_MS, Store};
-    const THREADS: u32 = 8;
-    const EACH: u32 = 10_000;
-    // To four loopback addresses: one would run out of ports for the connections that wait out TIME_WAIT.
+    for _ in 0..3 {
+        if burst_is_counted()? {
+            return Ok(());
+        }
+    }
+    Err("the writer kept up each time: nothing was counted by kind".to_owned())
+}
+
+/// Listens on every address and closes what connects: its port, and how many connections it has accepted so far.
+fn counting_listener() -> Result<(u16, Arc<AtomicU32>), String> {
     let listener = TcpListener::bind("0.0.0.0:0").map_err(|e| e.to_string())?;
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
-    thread::spawn(move || {
-        for stream in listener.incoming() {
-            drop(stream);
+    let accepted = Arc::new(AtomicU32::new(0));
+    thread::spawn({
+        let accepted = Arc::clone(&accepted);
+        move || {
+            for stream in listener.incoming() {
+                drop(stream);
+                accepted.fetch_add(1, Ordering::Relaxed);
+            }
         }
     });
-    let mut daemon = Running::start("burst", "mode = \"enforce\"\nno_match = \"allow\"\n")?;
-    let dir = format!("{DIR}/burst");
+    Ok((port, accepted))
+}
+
+/// A process that holds the write lock of a database until its input ends.
+fn hold_write_lock(database: &str) -> Result<Child, String> {
     let mut holder = Command::new("python3")
         .args([
             "-c",
-            "import sqlite3, sys, time\nc = sqlite3.connect(sys.argv[1], isolation_level=None)\nc.execute('BEGIN IMMEDIATE')\nprint('held', flush=True)\ntime.sleep(3)\nc.execute('ROLLBACK')",
-            &format!("{dir}/state.db"),
+            "import sqlite3, sys\nc = sqlite3.connect(sys.argv[1], isolation_level=None)\nc.execute('BEGIN IMMEDIATE')\nprint('held', flush=True)\nsys.stdin.read()\nc.execute('ROLLBACK')",
+            database,
         ])
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
         .map_err(|e| e.to_string())?;
@@ -1978,17 +1996,62 @@ pub fn a_burst_of_connections_is_counted() -> Result<(), String> {
         let _ = std::io::BufReader::new(stdout).read_line(&mut held);
     }
     check(held.contains("held"), "the write lock wasn't taken", &held)?;
+    Ok(holder)
+}
+
+/// Whether the burst was faster than the writer, and all of it counted then.
+fn burst_is_counted() -> Result<bool, String> {
+    use snitchhiker_daemon::store::{Dimension, HOUR_MS, Store};
+    const THREADS: u32 = 8;
+    const EACH: u32 = 10_000;
+    /// More than the writer's queue and the batch in its hands.
+    const ENOUGH: u32 = 40_000;
+    /// Less than the writer waits for the lock.
+    const HELD_AT_MOST: Duration = Duration::from_secs(4);
+    /// The connections that may wait to be accepted: fewer than the listener has room for (128). It drops the SYNs of
+    /// those above that, and a client that has a few dropped in a row waits for many seconds.
+    const WAITING: u32 = 64;
+    // To four loopback addresses: one would run out of ports for the connections that wait out TIME_WAIT.
+    let (port, accepted) = counting_listener()?;
+    let mut daemon = Running::start("burst", "mode = \"enforce\"\nno_match = \"allow\"\n")?;
+    // The kernel tracks a closed connection for two minutes more, and drops the packets of new ones when its table is
+    // full: a burst right after another one needs the room of both.
+    std::fs::write("/proc/sys/net/netfilter/nf_conntrack_max", "262144")
+        .map_err(|e| format!("nf_conntrack_max: {e}"))?;
+    run("conntrack", &["-F"])?;
+    let dir = format!("{DIR}/burst");
+    let mut holder = hold_write_lock(&format!("{dir}/state.db"))?;
     let started = Instant::now();
+    let made = Arc::new(AtomicU32::new(0));
     let clients: Vec<_> = (0..THREADS)
         .map(|thread| {
+            let made = Arc::clone(&made);
+            let accepted = Arc::clone(&accepted);
             thread::spawn(move || {
                 let address = format!("127.0.0.{}:{port}", 1 + thread % 4);
+                let waiting = || {
+                    made.load(Ordering::Relaxed)
+                        .saturating_sub(accepted.load(Ordering::Relaxed))
+                };
                 (0..EACH)
-                    .filter(|_| std::net::TcpStream::connect(&address).is_ok())
+                    .filter(|_| {
+                        while waiting() > WAITING {
+                            thread::sleep(Duration::from_micros(100));
+                        }
+                        std::net::TcpStream::connect(&address).is_ok()
+                    })
+                    .inspect(|_| {
+                        made.fetch_add(1, Ordering::Relaxed);
+                    })
                     .count()
             })
         })
         .collect();
+    while made.load(Ordering::Relaxed) < ENOUGH && started.elapsed() < HELD_AT_MOST {
+        thread::sleep(Duration::from_millis(10));
+    }
+    // The end of its input has it let go of the lock.
+    drop(holder.stdin.take());
     let connected: usize = clients.into_iter().map(|c| c.join().unwrap_or(0)).sum();
     let took = started.elapsed();
     let _ = holder.wait();
@@ -2025,22 +2088,18 @@ pub fn a_burst_of_connections_is_counted() -> Result<(), String> {
         "not all connections were made",
         &found,
     )?;
-    // A SYN the full listener dropped and the client sent again is decided again.
+    // A SYN that was dropped and sent again is decided again.
     check(
         counted >= u64::from(THREADS * EACH),
         "the counts miss connections",
         &found,
     )?;
     check(
-        u64::try_from(rows).unwrap_or(u64::MAX) < counted,
-        "the writer kept up: nothing was counted by kind",
-        &found,
-    )?;
-    check(
         !alerts.iter().any(|a| a.kind == "dropped_events"),
         "connections were lost",
         &found,
-    )
+    )?;
+    Ok(u64::try_from(rows).unwrap_or(u64::MAX) < counted)
 }
 
 /// A rule on a program's package (`pkg:`) holds for the program the package installed, and for no other.

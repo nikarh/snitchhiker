@@ -58,6 +58,9 @@ grep -q '^admin_groups' /etc/snitchhiker/daemon.toml || printf 'admin_groups = [
 # What an earlier run left connecting would be asked about again as the app starts.
 pkill -x curl || true
 pkill -f /opt/tool/versions || true
+# The VM's clock is synchronized whenever its service gets to it: a prompt for that would come between what a scenario
+# asks and answers, or move what it clicks.
+systemctl stop systemd-timesyncd || true
 systemctl restart snitchhikerd
 if [ -n '${SNITCHHIKER_UI_REMOTE:-}' ]; then
   systemctl start snitchhiker-remote
@@ -74,10 +77,16 @@ else
   rm -f /home/mallory/.config/snitchhiker/ui.toml
 fi
 install -d -o mallory -m 700 /run/user/\$uid
+# until_true <seconds> <command>: runs it until it succeeds, so many seconds at most.
+until_true() { local end=\$((SECONDS + \$1)); shift; until "\$@"; do [ \$SECONDS -lt \$end ] || return 0; sleep 0.2; done; }
+# The session of an earlier run, and its socket: the app would be started in it, or its window taken for the new one's.
 pkill -u mallory -x sway || true
 pkill -u mallory -f snitchhiker-ui || true
 pkill -u mallory -x mako || true
 pkill -u mallory -x dbus-daemon || true
+gone() { ! pgrep -u mallory -x "sway|mako|dbus-daemon" >/dev/null && ! pgrep -u mallory -f snitchhiker-ui >/dev/null; }
+until_true 10 gone
+rm -f /run/user/\$uid/wayland-1 /run/user/\$uid/wayland-1.lock
 # The prompt window floats, as the documentation tells sway users to have it (sway tiles new windows otherwise). With
 # SNITCHHIKER_UI_PROMPTS=1 it shows in the bottom right corner, without taking the keyboard; otherwise it is kept out
 # of sight (the scratchpad), so that prompts for the VM's own traffic don't cover what scenarios about something
@@ -101,10 +110,18 @@ runuser -u mallory -- env XDG_RUNTIME_DIR=/run/user/\$uid WLR_BACKENDS=headless 
     LANG=C.UTF-8 /usr/bin/snitchhiker-ui >/tmp/ui.log 2>&1
   ' </dev/null >/dev/null 2>&1 &
 for _ in \$(seq 50); do [ -S /run/user/\$uid/wayland-1 ] && break; sleep 0.1; done
-sleep 4
 rm -rf /tmp/ui-shots && install -d -m 755 /tmp/ui-shots
 session() { runuser -u mallory -- env XDG_RUNTIME_DIR=/run/user/\$uid WAYLAND_DISPLAY=wayland-1 "\$@"; }
+# Whether the app's window is there: a click before that is lost.
+window() {
+  session env SWAYSOCK="/run/user/\$uid/sway-ipc.\$uid.\$(pgrep -n -u mallory -x sway).sock" swaymsg -t get_tree \
+    | grep -c '"app_id": "snitchhiker"' >/dev/null
+}
+# Whether the screen stays the same for a moment: the page is drawn, with what the app was told by then.
+still() { local before; before=\$(session grim - | sha256sum); sleep 0.3; [ "\$(session grim - | sha256sum)" = "\$before" ]; }
 click() { session /tmp/snitchhiker-e2e-ui --click "\$1" "\$2"; sleep 1; }
+until_true 60 window
+until_true 20 still
 # A page of the rail, by name: its entries are 30 pixels apart from Prompts down (at 109, under the node's name), with
 # 12 more between the groups.
 page() {
