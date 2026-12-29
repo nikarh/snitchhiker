@@ -19,10 +19,10 @@ env:
 
 jobs:
   caches:
-    # The caches of a repository share 10 GB: with more, those used longest ago are thrown out, main's too, and what
-    # misses its cache takes many times as long. Those of other branches (GitHub's code scanning makes them, for one) are
-    # deleted when main moves on: every branch can use main's.
-    name: caches of other branches
+    # The caches of a repository share 10 GB: with more, those used longest ago are thrown out, the builds' too, and what
+    # misses its cache takes many times as long. Deleted when main moves on: those of other branches, which can all use
+    # main's, and what GitHub's code scanning keeps of the dependencies on each push, but for the newest.
+    name: caches no longer needed
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -30,13 +30,15 @@ jobs:
       actions: write
     steps:
       - run: |
-          ids=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/caches?per_page=100" \
-            --jq '.actions_caches[] | select(.ref != "refs/heads/main") | .id')
-          for id in ${ids}; do
-            gh api -X DELETE "repos/${GITHUB_REPOSITORY}/actions/caches/${id}" || true
-          done
+          gh cache list --limit 1000 --json id,key,ref,createdAt --jq '
+            map(select(.ref != "refs/heads/main"))
+            + (map(select(.ref == "refs/heads/main" and (.key | startswith("codeql-dependencies-"))))
+              | sort_by(.createdAt) | .[:-1])
+            | .[].id' > old
+          while read -r id; do gh cache delete "${id}" || true; done < old
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
 
   check:
     name: fmt, lint, tests
