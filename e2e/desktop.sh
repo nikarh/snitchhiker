@@ -137,13 +137,19 @@ fi
 ui "${shots}/notification" '
 pkill -x curl || true
 for id in $(snitchhiker rules | awk "\$1 ~ /^[0-9]+\$/ {print \$1}"); do snitchhiker rules rm "$id" >/dev/null; done
+last=$(snitchhiker events --limit 1 | awk "{print \$1}")
 runuser -u mallory -- curl -s -m 20 http://198.51.100.9:8443 >/dev/null 2>&1 &
-sleep 2
 bus=$(cat /run/user/$uid/bus-address)
-id=$(runuser -u mallory -- env DBUS_SESSION_BUS_ADDRESS=$bus makoctl list | grep -o "^Notification [0-9]*" | head -1 | grep -o "[0-9]*$")
-runuser -u mallory -- env DBUS_SESSION_BUS_ADDRESS=$bus makoctl invoke -n "$id" allow-once
-sleep 2
-{ snitchhiker rules; snitchhiker events --limit 3; } > /tmp/desktop-result.txt' "${ask}" >/dev/null 2>&1
+notifications() { runuser -u mallory -- env DBUS_SESSION_BUS_ADDRESS=$bus makoctl "$@"; }
+# The notification for curl, whatever else asks at the same time.
+asked() { id=$(notifications list | sed -n "s/^Notification \([0-9]*\): curl .*/\1/p" | head -1); [ -n "$id" ]; }
+until_true 15 asked
+notifications invoke -n "$id" allow-once
+# The events since then: an earlier one for the same address is no answer.
+events() { snitchhiker events --limit 10 | awk -v last="$last" "\$1 > last+0"; }
+decided() { events | grep -F 198.51.100.9 >/dev/null; }
+until_true 10 decided
+{ snitchhiker rules; events; } > /tmp/desktop-result.txt' "${ask}" >/dev/null 2>&1
 out=$(result)
 if grep -q "allow  uid 1001   /usr/bin/curl -> 198.51.100.9:8443" <<<"${out}" && ! grep -q "198.51.100.9" <<<"$(grep -v ' -> ' <<<"${out}")"; then
   pass notification-allows-once

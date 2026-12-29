@@ -58,6 +58,9 @@ grep -q '^admin_groups' /etc/snitchhiker/daemon.toml || printf 'admin_groups = [
 # What an earlier run left connecting would be asked about again as the app starts.
 pkill -x curl || true
 pkill -f /opt/tool/versions || true
+# The VM's clock is synchronized whenever its service gets to it: a prompt for that would come between what a scenario
+# asks and answers, or move what it clicks.
+systemctl stop systemd-timesyncd || true
 systemctl restart snitchhikerd
 if [ -n '${SNITCHHIKER_UI_REMOTE:-}' ]; then
   systemctl start snitchhiker-remote
