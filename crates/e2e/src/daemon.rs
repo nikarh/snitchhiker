@@ -1411,6 +1411,17 @@ impl Neighbour {
             .map_err(|e| e.to_string())?;
         Ok(String::from_utf8_lossy(&output.stdout).contains("connected"))
     }
+
+    /// Whether the neighbour can connect to 10.213.0.1:`port`, tried for up to 30 seconds: for when it should.
+    fn gets_through(port: u16) -> Result<bool, String> {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let connected = Self::connects(port)?;
+            if connected || Instant::now() > deadline {
+                return Ok(connected);
+            }
+        }
+    }
 }
 
 impl Drop for Neighbour {
@@ -1437,29 +1448,34 @@ pub fn system_firewall_filters_inbound() -> Result<(), String> {
         std::fs::write(&path, text).map_err(|e| e.to_string())?;
         Ok(path)
     };
-    let before = Neighbour::connects(port)?;
+    let before = Neighbour::gets_through(port)?;
     daemon.cli(&["system", "import", &write("closed", &closed)?])?;
     let dropped = Neighbour::connects(port)?;
     let shown = daemon.cli(&["system"])?;
     daemon.cli(&["system", "import", &write("open", &open)?])?;
-    let allowed = Neighbour::connects(port)?;
-    // On trial and never confirmed: back to `open` after 10 s.
+    let allowed = Neighbour::gets_through(port)?;
+    // On trial and never confirmed: back to `open` after 15 s.
     let trial = daemon.cli(&[
         "system",
         "import",
         "--trial",
-        "10",
+        "15",
         &write("closed", &closed)?,
     ])?;
     let during = Neighbour::connects(port)?;
-    thread::sleep(Duration::from_secs(12));
-    let reverted = Neighbour::connects(port)?;
-    let history = daemon.cli(&["history", "--limit", "3"])?;
+    // Recorded once it is done.
+    let deadline = Instant::now() + Duration::from_secs(45);
+    let mut history = daemon.cli(&["history", "--limit", "3"])?;
+    while !history.contains("not confirmed") && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(250));
+        history = daemon.cli(&["history", "--limit", "3"])?;
+    }
+    let reverted = Neighbour::gets_through(port)?;
     let refused = daemon
         .cli(&["system", "import", &write("bad", "enabled = true\ninput = \"drop\"\nforward = \"accept\"\n[[rules]]\nenabled = true\nchain = \"input\"\ndestination_ports = [1, 2]\ntarget = \"accept\"\n")?])
         .is_err();
     daemon.cli(&["system", "off"])?;
-    let off = Neighbour::connects(port)?;
+    let off = Neighbour::gets_through(port)?;
     let table_gone = !run("nft", &["list", "tables"])?.contains("snitchhiker_system");
     daemon.stop()?;
     drop(listener);
