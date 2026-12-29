@@ -6,7 +6,7 @@
 //! The monitor says what was asked and answered, not who asked: its names count as "recently resolved for this
 //! address", like the answers resolved's own upstream queries bring. Only root may subscribe; resolved checks.
 //!
-//! When resolved isn't running, the thread waits for its socket to appear (inotify), never on a timer.
+//! When resolved isn't running, the thread waits for its socket to be made (see `sockets`).
 
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::net::IpAddr;
@@ -27,22 +27,13 @@ pub fn spawn(learn: impl Fn(&Answer) + Send + 'static) -> std::io::Result<()> {
     std::thread::Builder::new()
         .name("resolved".to_owned())
         .spawn(move || {
-            loop {
-                match UnixStream::connect(SOCKET) {
-                    Ok(stream) => {
-                        info!("following systemd-resolved's answers");
-                        if let Err(error) = follow(stream, &learn) {
-                            debug!(%error, "systemd-resolved's monitor ended");
-                        }
-                    }
-                    Err(error) => debug!(%error, "systemd-resolved's monitor isn't there"),
+            let error = crate::sockets::follow(Path::new(SOCKET), |stream| {
+                info!("following systemd-resolved's answers");
+                if let Err(error) = follow(stream, &learn) {
+                    debug!(%error, "systemd-resolved's monitor ended");
                 }
-                // Gone, or never there: wait until its socket is (re)created.
-                if let Err(error) = crate::sockets::wait_for(Path::new(SOCKET)) {
-                    warn!(%error, "waiting for systemd-resolved; its answers are no longer followed");
-                    return;
-                }
-            }
+            });
+            warn!(%error, "waiting for systemd-resolved; its answers are no longer followed");
         })?;
     Ok(())
 }

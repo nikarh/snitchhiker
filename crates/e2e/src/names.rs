@@ -272,6 +272,66 @@ pub fn names_from_systemd_resolved() -> Result<(), String> {
     )
 }
 
+/// While systemd-resolved is stopped, its socket's file may stay behind, refusing connections: the daemon waits for it
+/// without using the processor, and follows resolved again once it is back.
+pub fn resolved_is_followed_again_after_a_stop() -> Result<(), String> {
+    const SOCKET: &str = "/run/systemd/resolve/io.systemd.Resolve.Monitor";
+    // Its sockets are units of their own on newer systemds, which would start it again.
+    let list = ["list-units", "--plain", "--no-legend", "systemd-resolved*"];
+    crate::util::run("systemctl", &["start", "systemd-resolved"])?;
+    let units = crate::util::run("systemctl", &list)?;
+    let units: Vec<&str> = units
+        .lines()
+        .filter_map(|line| line.split_whitespace().next())
+        .collect();
+    crate::util::run("systemctl", &[&["stop"], units.as_slice()].concat())?;
+    if !std::path::Path::new(SOCKET).exists() {
+        std::fs::create_dir_all("/run/systemd/resolve").map_err(|e| e.to_string())?;
+        drop(std::os::unix::net::UnixListener::bind(SOCKET).map_err(|e| e.to_string())?);
+    }
+    let refused = std::os::unix::net::UnixStream::connect(SOCKET).is_err();
+    let mut daemon = Running::start("resolved-stopped", "mode = \"monitor\"\n")?;
+    // Past its first tries.
+    thread::sleep(Duration::from_secs(5));
+    let before = processor_time()?;
+    thread::sleep(Duration::from_secs(3));
+    let used = processor_time()? - before;
+    crate::util::run("systemctl", &[&["start"], units.as_slice()].concat())?;
+    let log = format!("{}/daemon.log", daemon.dir());
+    let followed = crate::util::eventually(Duration::from_secs(10), || {
+        std::fs::read_to_string(&log)
+            .is_ok_and(|log| log.contains("following systemd-resolved's answers"))
+    });
+    daemon.stop()?;
+    check(refused, "the socket left behind takes connections", SOCKET)?;
+    check(
+        used < 100,
+        "the daemon was busy while systemd-resolved was stopped",
+        &format!("{used} hundredths of a second of processor time in 3 s"),
+    )?;
+    check(
+        followed,
+        "systemd-resolved wasn't followed again",
+        &std::fs::read_to_string(&log).unwrap_or_default(),
+    )
+}
+
+/// The processor time the daemon used so far, in hundredths of a second.
+fn processor_time() -> Result<u64, String> {
+    let pid =
+        std::fs::read_to_string("/run/snitchhiker/snitchhikerd.pid").map_err(|e| e.to_string())?;
+    let stat =
+        std::fs::read_to_string(format!("/proc/{}/stat", pid.trim())).map_err(|e| e.to_string())?;
+    // utime and stime, the 14th and 15th fields; the second one, the name, may have spaces.
+    let fields = stat.rsplit_once(')').map_or("", |(_, rest)| rest);
+    Ok(fields
+        .split_whitespace()
+        .skip(11)
+        .take(2)
+        .filter_map(|ticks| ticks.parse::<u64>().ok())
+        .sum())
+}
+
 /// A name libc reads from `/etc/hosts` itself crosses no network and no resolver: only `getaddrinfo()`'s uprobes see
 /// it, in the process, before it connects. A host rule then decides the connection; another process connecting to the
 /// address without resolving the name isn't named by it.

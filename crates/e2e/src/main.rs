@@ -376,6 +376,10 @@ const SCENARIOS: &[Scenario] = &[
         names::names_from_systemd_resolved,
     ),
     (
+        "names/resolved-is-followed-again-after-a-stop",
+        names::resolved_is_followed_again_after_a_stop,
+    ),
+    (
         "names/names-from-getaddrinfo",
         names::names_from_getaddrinfo,
     ),

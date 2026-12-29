@@ -152,7 +152,7 @@ impl Running {
         Ok(running)
     }
 
-    fn dir(&self) -> String {
+    pub fn dir(&self) -> String {
         Path::new(&self.config)
             .parent()
             .map_or_else(String::new, |dir| dir.display().to_string())
