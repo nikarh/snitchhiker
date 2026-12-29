@@ -6,8 +6,8 @@
 <a href=#6 id=6 data-nosnippet>6</a>//! of every table before adding a set element).
 <a href=#7 id=7 data-nosnippet>7</a>
 <a href=#8 id=8 data-nosnippet>8</a></span><span class="kw">use </span><span class="kw">crate</span>::netlink::{
-<a href=#9 id=9 data-nosnippet>9</a>    AF_UNSPEC, NFNL_MSG_BATCH_BEGIN, NFNL_MSG_BATCH_END, NFNL_SUBSYS_NFTABLES, NFPROTO_INET,
-<a href=#10 id=10 data-nosnippet>10</a>    NLM_F_ACK, NLM_F_APPEND, NLM_F_CREATE, Writer,
+<a href=#9 id=9 data-nosnippet>9</a>    AF_UNSPEC, ENOBUFS, NFNL_MSG_BATCH_BEGIN, NFNL_MSG_BATCH_END, NFNL_SUBSYS_NFTABLES,
+<a href=#10 id=10 data-nosnippet>10</a>    NFPROTO_INET, NLM_F_ACK, NLM_F_APPEND, NLM_F_CREATE, Writer,
 <a href=#11 id=11 data-nosnippet>11</a>};
 <a href=#12 id=12 data-nosnippet>12</a>
 <a href=#13 id=13 data-nosnippet>13</a><span class="kw">const </span>NFT_MSG_NEWTABLE: u16 = <span class="number">0</span>;
@@ -901,36 +901,48 @@
 <a href=#901 id=901 data-nosnippet>901</a>        })
 <a href=#902 id=902 data-nosnippet>902</a>    }
 <a href=#903 id=903 data-nosnippet>903</a>
-<a href=#904 id=904 data-nosnippet>904</a>    <span class="doccomment">/// Reads what the kernel announced; whether the table `name` was deleted.
-<a href=#905 id=905 data-nosnippet>905</a>    </span><span class="kw">pub fn </span>deleted(<span class="kw-2">&amp;mut </span><span class="self">self</span>, name: <span class="kw-2">&amp;</span>str) -&gt; std::io::Result&lt;bool&gt; {
-<a href=#906 id=906 data-nosnippet>906</a>        <span class="self">self</span>.deleted_any(<span class="kw-2">&amp;</span>[name])
+<a href=#904 id=904 data-nosnippet>904</a>    <span class="doccomment">/// Reads what the kernel announced; whether any of the tables `names` was deleted, or may have been.
+<a href=#905 id=905 data-nosnippet>905</a>    </span><span class="kw">pub fn </span>deleted_any(<span class="kw-2">&amp;mut </span><span class="self">self</span>, names: <span class="kw-2">&amp;</span>[<span class="kw-2">&amp;</span>str]) -&gt; std::io::Result&lt;bool&gt; {
+<a href=#906 id=906 data-nosnippet>906</a>        <span class="prelude-val">Ok</span>(<span class="self">self</span>.deletions(names)<span class="question-mark">? </span>!= <span class="prelude-val">Some</span>(<span class="number">0</span>))
 <a href=#907 id=907 data-nosnippet>907</a>    }
 <a href=#908 id=908 data-nosnippet>908</a>
-<a href=#909 id=909 data-nosnippet>909</a>    <span class="doccomment">/// Reads what the kernel announced; whether any of the tables `names` was deleted.
-<a href=#910 id=910 data-nosnippet>910</a>    </span><span class="kw">pub fn </span>deleted_any(<span class="kw-2">&amp;mut </span><span class="self">self</span>, names: <span class="kw-2">&amp;</span>[<span class="kw-2">&amp;</span>str]) -&gt; std::io::Result&lt;bool&gt; {
-<a href=#911 id=911 data-nosnippet>911</a>        <span class="self">self</span>.receive.clear();
-<a href=#912 id=912 data-nosnippet>912</a>        <span class="self">self</span>.socket.recv(<span class="kw-2">&amp;mut </span><span class="self">self</span>.receive, <span class="number">0</span>)<span class="question-mark">?</span>;
-<a href=#913 id=913 data-nosnippet>913</a>        <span class="kw">let </span><span class="kw-2">mut </span>deleted = <span class="bool-val">false</span>;
-<a href=#914 id=914 data-nosnippet>914</a>        <span class="kw">for </span>message <span class="kw">in </span><span class="kw">crate</span>::netlink::messages(<span class="kw-2">&amp;</span><span class="self">self</span>.receive) {
-<a href=#915 id=915 data-nosnippet>915</a>            <span class="kw">if </span>message.kind != (NFNL_SUBSYS_NFTABLES &lt;&lt; <span class="number">8</span>) | NFT_MSG_DELTABLE {
-<a href=#916 id=916 data-nosnippet>916</a>                <span class="kw">continue</span>;
-<a href=#917 id=917 data-nosnippet>917</a>            }
-<a href=#918 id=918 data-nosnippet>918</a>            <span class="kw">let </span>body = message
-<a href=#919 id=919 data-nosnippet>919</a>                .body
-<a href=#920 id=920 data-nosnippet>920</a>                .get(<span class="kw">crate</span>::netlink::NFGENMSG_LEN..)
-<a href=#921 id=921 data-nosnippet>921</a>                .unwrap_or_default();
-<a href=#922 id=922 data-nosnippet>922</a>            deleted |= <span class="kw">crate</span>::netlink::attributes(body).any(|(kind, value)| {
-<a href=#923 id=923 data-nosnippet>923</a>                <span class="kw">let </span>value = value.strip_suffix(<span class="kw-2">&amp;</span>[<span class="number">0</span>]).unwrap_or(value);
-<a href=#924 id=924 data-nosnippet>924</a>                kind == NFTA_TABLE_NAME &amp;&amp; names.iter().any(|name| value == name.as_bytes())
-<a href=#925 id=925 data-nosnippet>925</a>            });
-<a href=#926 id=926 data-nosnippet>926</a>        }
-<a href=#927 id=927 data-nosnippet>927</a>        <span class="prelude-val">Ok</span>(deleted)
-<a href=#928 id=928 data-nosnippet>928</a>    }
-<a href=#929 id=929 data-nosnippet>929</a>}
-<a href=#930 id=930 data-nosnippet>930</a>
-<a href=#931 id=931 data-nosnippet>931</a><span class="kw">impl </span>std::os::fd::AsFd <span class="kw">for </span>Monitor {
-<a href=#932 id=932 data-nosnippet>932</a>    <span class="kw">fn </span>as_fd(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; std::os::fd::BorrowedFd&lt;<span class="lifetime">'_</span>&gt; {
-<a href=#933 id=933 data-nosnippet>933</a>        <span class="self">self</span>.socket.as_fd()
-<a href=#934 id=934 data-nosnippet>934</a>    }
-<a href=#935 id=935 data-nosnippet>935</a>}
+<a href=#909 id=909 data-nosnippet>909</a>    <span class="doccomment">/// Reads what the kernel announced: how many deletions of the `inet` tables `names`. None when announcements were lost,
+<a href=#910 id=910 data-nosnippet>910</a>    /// the receive buffer having overflowed.
+<a href=#911 id=911 data-nosnippet>911</a>    </span><span class="kw">pub fn </span>deletions(<span class="kw-2">&amp;mut </span><span class="self">self</span>, names: <span class="kw-2">&amp;</span>[<span class="kw-2">&amp;</span>str]) -&gt; std::io::Result&lt;<span class="prelude-ty">Option</span>&lt;usize&gt;&gt; {
+<a href=#912 id=912 data-nosnippet>912</a>        <span class="self">self</span>.receive.clear();
+<a href=#913 id=913 data-nosnippet>913</a>        <span class="kw">match </span><span class="self">self</span>.socket.recv(<span class="kw-2">&amp;mut </span><span class="self">self</span>.receive, <span class="number">0</span>) {
+<a href=#914 id=914 data-nosnippet>914</a>            <span class="prelude-val">Err</span>(error) <span class="kw">if </span>error.raw_os_error() == <span class="prelude-val">Some</span>(ENOBUFS) =&gt; {
+<a href=#915 id=915 data-nosnippet>915</a>                <span class="comment">// This socket would lose more, without another error, until its buffer is empty. A new one gets
+<a href=#916 id=916 data-nosnippet>916</a>                // whatever is announced from here on.
+<a href=#917 id=917 data-nosnippet>917</a>                </span><span class="kw-2">*</span><span class="self">self </span>= <span class="self">Self</span>::open()<span class="question-mark">?</span>;
+<a href=#918 id=918 data-nosnippet>918</a>                <span class="kw">return </span><span class="prelude-val">Ok</span>(<span class="prelude-val">None</span>);
+<a href=#919 id=919 data-nosnippet>919</a>            }
+<a href=#920 id=920 data-nosnippet>920</a>            received =&gt; received<span class="question-mark">?</span>,
+<a href=#921 id=921 data-nosnippet>921</a>        };
+<a href=#922 id=922 data-nosnippet>922</a>        <span class="kw">let </span><span class="kw-2">mut </span>deleted: usize = <span class="number">0</span>;
+<a href=#923 id=923 data-nosnippet>923</a>        <span class="kw">for </span>message <span class="kw">in </span><span class="kw">crate</span>::netlink::messages(<span class="kw-2">&amp;</span><span class="self">self</span>.receive) {
+<a href=#924 id=924 data-nosnippet>924</a>            <span class="kw">if </span>message.kind != (NFNL_SUBSYS_NFTABLES &lt;&lt; <span class="number">8</span>) | NFT_MSG_DELTABLE
+<a href=#925 id=925 data-nosnippet>925</a>                || message.body.first() != <span class="prelude-val">Some</span>(<span class="kw-2">&amp;</span>NFPROTO_INET)
+<a href=#926 id=926 data-nosnippet>926</a>            {
+<a href=#927 id=927 data-nosnippet>927</a>                <span class="kw">continue</span>;
+<a href=#928 id=928 data-nosnippet>928</a>            }
+<a href=#929 id=929 data-nosnippet>929</a>            <span class="kw">let </span>body = message
+<a href=#930 id=930 data-nosnippet>930</a>                .body
+<a href=#931 id=931 data-nosnippet>931</a>                .get(<span class="kw">crate</span>::netlink::NFGENMSG_LEN..)
+<a href=#932 id=932 data-nosnippet>932</a>                .unwrap_or_default();
+<a href=#933 id=933 data-nosnippet>933</a>            <span class="kw">let </span>ours = <span class="kw">crate</span>::netlink::attributes(body).any(|(kind, value)| {
+<a href=#934 id=934 data-nosnippet>934</a>                <span class="kw">let </span>value = value.strip_suffix(<span class="kw-2">&amp;</span>[<span class="number">0</span>]).unwrap_or(value);
+<a href=#935 id=935 data-nosnippet>935</a>                kind == NFTA_TABLE_NAME &amp;&amp; names.iter().any(|name| value == name.as_bytes())
+<a href=#936 id=936 data-nosnippet>936</a>            });
+<a href=#937 id=937 data-nosnippet>937</a>            deleted = deleted.saturating_add(usize::from(ours));
+<a href=#938 id=938 data-nosnippet>938</a>        }
+<a href=#939 id=939 data-nosnippet>939</a>        <span class="prelude-val">Ok</span>(<span class="prelude-val">Some</span>(deleted))
+<a href=#940 id=940 data-nosnippet>940</a>    }
+<a href=#941 id=941 data-nosnippet>941</a>}
+<a href=#942 id=942 data-nosnippet>942</a>
+<a href=#943 id=943 data-nosnippet>943</a><span class="kw">impl </span>std::os::fd::AsFd <span class="kw">for </span>Monitor {
+<a href=#944 id=944 data-nosnippet>944</a>    <span class="kw">fn </span>as_fd(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; std::os::fd::BorrowedFd&lt;<span class="lifetime">'_</span>&gt; {
+<a href=#945 id=945 data-nosnippet>945</a>        <span class="self">self</span>.socket.as_fd()
+<a href=#946 id=946 data-nosnippet>946</a>    }
+<a href=#947 id=947 data-nosnippet>947</a>}
 </code></pre></div></section></main></body></html>
