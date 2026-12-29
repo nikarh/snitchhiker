@@ -309,7 +309,7 @@ impl Daemon {
                 .name(format!("queue-{number}"))
                 .spawn(move || {
                     if let Err(error) = decide_loop(&shared, queue, offset) {
-                        queue_lost(number, None, &error);
+                        queue_lost(number, &error);
                     }
                 })?;
         }
@@ -321,7 +321,7 @@ impl Daemon {
                 .name("dns".to_owned())
                 .spawn(move || {
                     if let Err(error) = dns_loop(&shared, queue) {
-                        queue_lost(number, None, &error);
+                        queue_lost(number, &error);
                     }
                 })?;
         }
@@ -707,6 +707,12 @@ impl Daemon {
         option_env!("SNITCHHIKER_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"))
     }
 
+    /// Whether the kernel doesn't let the daemon see programs being executed.
+    #[must_use]
+    pub fn exec_unseen(&self) -> bool {
+        self.shared.attribution.exec_error().is_some()
+    }
+
     /// The store, for the API's reads and writes.
     #[track_caller]
     pub fn store(&self) -> crate::locked::Guard<'_> {
@@ -724,6 +730,7 @@ impl Daemon {
             .map(|(cookie, sent, read)| (cookie, (sent, read)))
             .collect();
         let mut processes = ProcessCache::new(self.shared.host);
+        let mut programs = HashMap::new();
         let names = self
             .shared
             .names
@@ -746,10 +753,16 @@ impl Daemon {
                     destination_port: socket.id.remote_port,
                 };
                 let owner = self.shared.attribution.owner(&key);
-                // The program that has the socket now, whichever opened it.
+                // The program that has the socket now, whichever opened it. The cache is of the programs that opened flows:
+                // each process is read once for this list.
                 let process = owner.and_then(|o| {
-                    let now = snitchhiker_ebpf::FlowOwner { exec_id: None, ..o };
-                    processes.get(&now, || true)
+                    programs
+                        .entry((o.pid, o.start_boottime))
+                        .or_insert_with(|| {
+                            let now = snitchhiker_ebpf::FlowOwner { exec_id: None, ..o };
+                            processes.get(&now, || true)
+                        })
+                        .clone()
                 });
                 let pid = owner.map_or(0, |o| o.pid);
                 let (sent, read) = bytes.get(&socket.cookie).copied().unwrap_or_default();
@@ -1336,10 +1349,10 @@ fn queue_error(number: u16) -> impl Fn(std::io::Error) -> Error {
 }
 
 /// Ends the daemon, for the service to restart it: a queue nobody reads would hold its packets forever while a verdict
-/// writer keeps it bound, and let them pass once unbound, if its table has bypass. `netns` is the network namespace's
-/// inode, for a queue in another than the host's.
-pub fn queue_lost(number: u16, netns: Option<u64>, error: &Error) -> ! {
-    error!(%error, queue = number, netns, "a queue's thread failed: stopping");
+/// writer keeps it bound, and let them pass once unbound, if its table has bypass. Only for the host's queues: one in
+/// another network namespace is set up again there (`namespaces`), as this leaves the host undecided meanwhile.
+fn queue_lost(number: u16, error: &Error) -> ! {
+    error!(%error, queue = number, "a queue's thread failed: stopping");
     std::process::exit(1)
 }
 
@@ -1835,11 +1848,14 @@ pub(crate) fn decide(
     };
     // A helper's connection for a namespace decided inside was decided there already, with its program: deciding it
     // again here, knowing less, could only contradict that. Until then, the daemon starts deciding inside.
-    if helper && let Some((pid, inode)) = container.as_ref().and_then(|c| c.served) {
+    if helper
+        && let Some(found) = &container
+        && let Some((pid, inode)) = found.served
+    {
         if shared.namespaces.is_managed(inode) {
             return Decided::verdict(Verdict::Accept);
         }
-        shared.namespaces.request(pid, inode);
+        shared.namespaces.request(pid, inode, found);
     }
     // A network helper isn't the program: the one in the container is, unknown from out here.
     let process = if helper { None } else { process };

@@ -287,6 +287,14 @@ const SCENARIOS: &[Scenario] = &[
         daemon::connections_are_listed_and_killed,
     ),
     (
+        "daemon/listing-connections-reads-each-process-once",
+        daemon::listing_connections_reads_each_process_once,
+    ),
+    (
+        "daemon/status-says-when-executed-programs-arent-seen",
+        daemon::status_says_when_executed_programs_arent_seen,
+    ),
+    (
         "daemon/opensnitch-rules-import-and-apply",
         daemon::opensnitch_rules_import_and_apply,
     ),
@@ -418,6 +426,26 @@ const SCENARIOS: &[Scenario] = &[
     (
         "containers/a-namespace-that-loses-one-of-two-names-stays-decided",
         containers::a_namespace_that_loses_one_of_two_names_stays_decided,
+    ),
+    (
+        "containers/namespaces-that-cant-be-listed-stay-decided",
+        containers::namespaces_that_cant_be_listed_stay_decided,
+    ),
+    (
+        "containers/a-lost-queue-is-set-up-again-in-its-namespace",
+        containers::a_lost_queue_is_set_up_again_in_its_namespace,
+    ),
+    (
+        "containers/a-namespace-that-cant-be-set-up-at-first-is-decided",
+        containers::a_namespace_that_cant_be_set_up_at_first_is_decided,
+    ),
+    (
+        "containers/a-rootless-containers-lost-queue-leaves-it-to-the-host",
+        containers::a_rootless_containers_lost_queue_leaves_it_to_the_host,
+    ),
+    (
+        "containers/an-answer-decides-nothing-in-another-namespace",
+        containers::an_answer_decides_nothing_in_another_namespace,
     ),
     (
         "containers/the-packaged-service-sees-the-first-named-namespace",

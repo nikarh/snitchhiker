@@ -7,7 +7,7 @@ use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::util::{check, run};
+use crate::util::{check, eventually, run};
 
 const DIR: &str = "/tmp/snitchhiker-daemon-test";
 const PIDFILE: &str = "/run/snitchhiker/snitchhikerd.pid";
@@ -239,6 +239,56 @@ impl Running {
             .filter(|l| l.starts_with("Rss") || l.starts_with("VmData") || l.starts_with("Threads"))
             .collect::<Vec<_>>()
             .join("\n"))
+    }
+
+    /// The daemon's process.
+    pub fn pid(&self) -> Result<u32, String> {
+        Ok(self.child.as_ref().ok_or("not running")?.id())
+    }
+
+    /// Limits the daemon's open files so that it can open `free` more; returns the limit it had.
+    pub fn leave_files(&self, free: u64) -> Result<String, String> {
+        let open: std::collections::HashSet<u64> =
+            std::fs::read_dir(format!("/proc/{}/fd", self.pid()?))
+                .map_err(|e| e.to_string())?
+                .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok())
+                .collect();
+        // The limit is on their numbers: the lowest free ones are given out.
+        let last = (0..)
+            .filter(|number| !open.contains(number))
+            .take(usize::try_from(free).unwrap_or(usize::MAX))
+            .last();
+        self.limit_files(&last.map_or(0, |last| last + 1).to_string())
+    }
+
+    /// Whether the daemon ended by itself.
+    pub fn ended(&mut self) -> bool {
+        self.child
+            .as_mut()
+            .is_none_or(|child| !matches!(child.try_wait(), Ok(None)))
+    }
+
+    /// strace following every thread of the daemon, with `args`; returns once it does.
+    fn traced(&self, args: &[&str]) -> Result<Child, String> {
+        let mut strace = Command::new("strace")
+            .args(["-f", "-p", &self.pid()?.to_string()])
+            .args(args)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("strace: {e}"))?;
+        let mut line = String::new();
+        let mut stderr = std::io::BufReader::new(strace.stderr.take().ok_or("no stderr")?);
+        std::io::BufRead::read_line(&mut stderr, &mut line).map_err(|e| e.to_string())?;
+        // Read to its end, or strace would be stopped by a closed pipe.
+        thread::spawn(move || std::io::copy(&mut stderr, &mut std::io::sink()));
+        if line.contains("attached") {
+            Ok(strace)
+        } else {
+            let _ = strace.kill();
+            let _ = strace.wait();
+            Err(format!("strace didn't attach: {line}"))
+        }
     }
 
     pub fn cli(&self, args: &[&str]) -> Result<String, String> {
@@ -625,16 +675,30 @@ pub fn an_until_restart_rule_ends_with_the_daemon() -> Result<(), String> {
     check(!after, "the rule still held after the restart", &left)
 }
 
-/// The daemon taking its own tables out when it stops isn't taken for someone else's doing.
+/// The daemon taking its own tables out when it stops isn't taken for someone else's doing. Its last step, exiting, is
+/// held up for a second: the thread that watches the tables has the time to put them back, if it would.
 pub fn stopping_is_no_tampering() -> Result<(), String> {
     let settings = "mode = \"enforce\"\nno_match = \"deny\"\nfail = \"open\"\n";
     let mut daemon = Running::start("stop-alert", settings)?;
-    for _ in 0..8 {
-        daemon.restart(settings)?;
-    }
+    let mut strace = daemon.traced(&[
+        "-e",
+        "trace=exit_group",
+        "-e",
+        "inject=exit_group:delay_enter=1000000",
+    ])?;
+    let stopping = Instant::now();
+    daemon.stop()?;
+    let took = stopping.elapsed();
+    let _ = strace.wait();
+    let tables = run("nft", &["list", "tables"])?;
+    daemon.restart(settings)?;
     let alerts = daemon.cli(&["alerts"])?;
     daemon.stop()?;
-    let tables = run("nft", &["list", "tables"])?;
+    check(
+        took >= Duration::from_secs(1),
+        "the daemon's exit wasn't held up: this scenario shows nothing",
+        &format!("stopped after {took:?}"),
+    )?;
     check(
         !alerts.contains("table_removed"),
         "stopping raised an alert about the daemon's own table",
@@ -1245,6 +1309,140 @@ pub fn connections_are_listed_and_killed() -> Result<(), String> {
         killed.is_ok() && outcome.starts_with("killed"),
         "killing the connection didn't make the program's next send fail",
         &found,
+    )
+}
+
+/// Listing the live connections reads what a process is once, however many it has.
+pub fn listing_connections_reads_each_process_once() -> Result<(), String> {
+    const CONNECTIONS: usize = 100;
+    let (listener, port) = listener()?;
+    listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+    let mut daemon = Running::start("connections-once", "mode = \"monitor\"\n")?;
+    let script = format!(
+        "import os, socket, sys\nkept = [socket.create_connection(('127.0.0.1', {port})) for _ in range({CONNECTIONS})]\n\
+         print(os.getpid(), flush=True)\nsys.stdin.read()"
+    );
+    let mut python = Command::new("runuser")
+        .args(["-u", "mallory", "--", "python3", "-c", &script])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    let mut accepted = Vec::with_capacity(CONNECTIONS);
+    let all = eventually(Duration::from_secs(10), || {
+        while let Ok((connection, _)) = listener.accept() {
+            accepted.push(connection);
+        }
+        accepted.len() == CONNECTIONS
+    });
+    if !all {
+        let _ = python.kill();
+        let _ = python.wait();
+        return Err(format!(
+            "only {} of the program's {CONNECTIONS} connections arrived",
+            accepted.len()
+        ));
+    }
+    let mut pid = String::new();
+    std::io::BufRead::read_line(
+        &mut std::io::BufReader::new(python.stdout.take().ok_or("no stdout")?),
+        &mut pid,
+    )
+    .map_err(|e| e.to_string())?;
+    let pid = pid.trim().to_owned();
+    let trace = format!("{}/readlink.trace", daemon.dir());
+    let mut strace = daemon.traced(&["-e", "trace=readlink,readlinkat", "-o", &trace])?;
+    let listed = daemon.cli(&["connections"]);
+    // It lets go of the daemon, and writes what it saw.
+    run("kill", &["-INT", &strace.id().to_string()])?;
+    let _ = strace.wait();
+    // Ends with its input.
+    drop(python.stdin.take());
+    let _ = python.wait();
+    drop(accepted);
+    daemon.stop()?;
+    let listed = listed?;
+    let trace = std::fs::read_to_string(&trace).map_err(|e| e.to_string())?;
+    let rows = listed.lines().filter(|l| l.contains("/python3")).count();
+    let reads = trace.matches(&format!("\"/proc/{pid}/exe\"")).count();
+    check(
+        rows == CONNECTIONS && reads == 1,
+        "the program's connections aren't all listed, or it was read more than once",
+        &format!("{rows} connections of {pid}, read {reads} times"),
+    )
+}
+
+/// Attaches programs that do nothing to the kernel function executing passes through, as many as it takes for the
+/// kernel to refuse another; says so, and holds them until its input ends.
+const CROWD_EXEC: &str = r#"
+import ctypes, platform, re, struct, subprocess, sys
+types = subprocess.run(["bpftool", "btf", "dump", "file", "/sys/kernel/btf/vmlinux", "format", "raw"],
+                       capture_output=True, text=True, check=True).stdout
+target = int(re.search(r"^\[(\d+)\] FUNC 'begin_new_exec'", types, re.M).group(1))
+libc = ctypes.CDLL(None, use_errno=True)
+def bpf(command, attributes):
+    buffer = ctypes.create_string_buffer(attributes, 144)
+    return libc.syscall({"x86_64": 321, "aarch64": 280}[platform.machine()], command, buffer, 144)
+# r0 = 0; exit
+program = ctypes.create_string_buffer(bytes.fromhex("b700000000000000" "9500000000000000"), 16)
+license = ctypes.create_string_buffer(b"GPL")
+held = 0
+while held < 1000:
+    # BPF_PROG_LOAD of a BPF_PROG_TYPE_TRACING program (26) for BPF_TRACE_FENTRY (24) of the function.
+    load = struct.pack("=IIQQ", 26, 2, ctypes.addressof(program), ctypes.addressof(license)).ljust(68, b"\0")
+    load = (load + struct.pack("=I", 24)).ljust(108, b"\0") + struct.pack("=I", target)
+    loaded = bpf(5, load)
+    if loaded < 0:
+        sys.exit(f"loading: errno {ctypes.get_errno()}")
+    # BPF_RAW_TRACEPOINT_OPEN without a name attaches it to what it was loaded for.
+    if bpf(17, struct.pack("=QI", 0, loaded)) < 0:
+        break
+    held += 1
+print("full", held, flush=True)
+sys.stdin.read()
+"#;
+
+/// When the kernel doesn't let the daemon see programs being executed, it starts all the same, and its status says so.
+pub fn status_says_when_executed_programs_arent_seen() -> Result<(), String> {
+    let settings = "mode = \"monitor\"\n";
+    let warning = "programs aren't seen being executed";
+    let mut crowd = Command::new("python3")
+        .args(["-c", CROWD_EXEC])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    let mut full = String::new();
+    std::io::BufRead::read_line(
+        &mut std::io::BufReader::new(crowd.stdout.take().ok_or("no stdout")?),
+        &mut full,
+    )
+    .map_err(|e| e.to_string())?;
+    let unseen = Running::start("exec-unseen", settings).and_then(|mut daemon| {
+        let status = daemon.cli(&["status"])?;
+        daemon.stop()?;
+        Ok(status)
+    });
+    drop(crowd.stdin.take());
+    let _ = crowd.wait();
+    let mut daemon = Running::start("exec-seen", settings)?;
+    let seen = daemon.cli(&["status"])?;
+    daemon.stop()?;
+    let unseen = unseen?;
+    check(
+        full.starts_with("full"),
+        "the kernel function wasn't filled up",
+        &full,
+    )?;
+    check(
+        unseen.contains(warning),
+        "the status doesn't say that executed programs aren't seen",
+        &format!("{full}{unseen}"),
+    )?;
+    check(
+        !seen.contains(warning),
+        "the status warns although executed programs are seen",
+        &seen,
     )
 }
 

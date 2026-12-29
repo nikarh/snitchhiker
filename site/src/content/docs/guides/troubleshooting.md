@@ -60,6 +60,7 @@ The app says "You can see this node, but not change it", and changes are refused
 
 - **The configuration doesn't parse**: the log says what is wrong and where. The [configuration reference](/reference/configuration/) has every key.
 - **The eBPF programs don't load**: the daemon needs Linux 6.5 or newer with BTF (`/sys/kernel/btf/vmlinux`), and the capabilities its unit grants ([Install](/install/linux/)). It doesn't start without them rather than decide connections whose program it can't know.
+- **`status` warns that programs aren't seen being executed**: the daemon runs, but the kernel refused the program that watches for it (the log says why). A program that connects and at once executes another may then be taken for the one it became.
 - **Another program uses the queues**: NFQUEUE numbers 0 to 4 by default. Move Snitchhiker's with [`queue`](/reference/configuration/#queue-queues).
 
 A start that fails removes the daemon's tables, so connections aren't blocked while it can't run. With `fail = "closed"`, they are while it is stopped or restarting after a crash (until it crashed 3 times in 5 minutes); on a machine you reach over the network, keep `fail = "open"`. `sudo snitchhikerd cleanup` removes the tables by hand.

@@ -20,7 +20,7 @@ snitchhiker <command> [options]
 
 ## `status`
 
-The daemon's version, mode and policy, and its counters: rules in effect, connections decided since it started, history entries dropped because the database couldn't keep up, prompts waiting, and connected clients (this command's own connection included).
+The daemon's version, mode and policy, and its counters: rules in effect, connections decided since it started, history entries dropped because the database couldn't keep up, prompts waiting, and connected clients (this command's own connection included). A warning follows when the daemon isn't told which programs are executed: a program that connects and at once becomes another can then pass for that one (the daemon's log says why).
 
 ## `policy`
 

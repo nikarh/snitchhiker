@@ -7,7 +7,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::daemon::Running;
-use crate::util::{check, run};
+use crate::util::{check, eventually, run};
+use snitchhiker_proto::v1;
 
 const IMAGE: &str = "snitchhiker-e2e/busybox";
 
@@ -700,6 +701,369 @@ pub fn a_namespace_that_loses_one_of_two_names_stays_decided() -> Result<(), Str
         !again.is_empty() && threads.lines().count() == 1,
         "a namespace made again under the same name isn't decided inside, or the first wasn't let go",
         &format!("queues: {again}\nthreads:\n{threads}"),
+    )
+}
+
+/// Whether a queue is bound in the named namespace `name`: its table lets everything pass without one.
+fn queue_bound(name: &str) -> bool {
+    in_namespace(name, &["cat", "/proc/net/netfilter/nfnetlink_queue"])
+        .is_ok_and(|queues| !queues.is_empty())
+}
+
+/// Whether the daemon decides inside the named namespace `name`: its table goes in after its queue.
+fn decided_inside(name: &str) -> bool {
+    queue_bound(name)
+        && in_namespace(name, &["nft", "list", "table", "inet", "snitchhiker"]).is_ok()
+}
+
+fn in_namespace(name: &str, command: &[&str]) -> Result<String, String> {
+    run("ip", &[&["netns", "exec", name], command].concat())
+}
+
+/// A new named namespace, once the daemon decides inside it.
+fn namespace(name: &str) -> Result<(), String> {
+    let _ = run("ip", &["netns", "del", name]);
+    run("ip", &["netns", "add", name])?;
+    in_namespace(name, &["ip", "link", "set", "lo", "up"])?;
+    check(
+        eventually(Duration::from_secs(10), || decided_inside(name)),
+        "the daemon doesn't decide inside the namespace",
+        name,
+    )
+}
+
+/// Something is mounted while the daemon can't look at which namespaces there are (it has no file descriptor left): it
+/// goes on deciding inside those it knows, and finds the ones added meanwhile once it can. A name among them that
+/// leads nowhere doesn't keep it from that.
+pub fn namespaces_that_cant_be_listed_stay_decided() -> Result<(), String> {
+    let mut daemon = Running::start("netns-list", "mode = \"enforce\"\nno_match = \"deny\"\n")?;
+    namespace("e2e-known")?;
+    let _ = run("ip", &["netns", "del", "e2e-added"]);
+    let astray = "/run/netns/e2e-astray";
+    let _ = std::fs::remove_file(astray);
+    std::os::unix::fs::symlink("e2e-astray", astray).map_err(|e| e.to_string())?;
+    let limits = daemon.limit_files("3")?;
+    // A mount too, which has the daemon look.
+    run("ip", &["netns", "add", "e2e-added"])?;
+    let let_go = eventually(Duration::from_secs(2), || !queue_bound("e2e-known"));
+    daemon.limit_files(&limits)?;
+    let added = eventually(Duration::from_secs(10), || queue_bound("e2e-added"));
+    let known = queue_bound("e2e-known");
+    let _ = std::fs::remove_file(astray);
+    for name in ["e2e-known", "e2e-added"] {
+        run("ip", &["netns", "del", name])?;
+    }
+    daemon.stop()?;
+    check(
+        !let_go && known,
+        "the daemon let go of a namespace it couldn't look for",
+        &format!("let go {let_go}, decided after {known}"),
+    )?;
+    check(
+        added,
+        "a namespace added meanwhile isn't decided inside",
+        "no queue is bound in it",
+    )
+}
+
+/// Has the daemon lose its queue in a namespace, and leaves it without a file descriptor to set it up again: more
+/// announcements about tables in there than its socket has room for. `nft` runs a script in the namespace. Returns the
+/// limit of open files the daemon had.
+fn lose_queue(
+    daemon: &Running,
+    nft: impl FnOnce(&str) -> Result<String, String>,
+) -> Result<String, String> {
+    const TABLES: usize = 4000;
+    let mut batch = String::new();
+    for table in 0..TABLES {
+        use std::fmt::Write as _;
+        let _ = writeln!(batch, "add table ip e2e{table}\ndelete table ip e2e{table}");
+    }
+    let path = "/tmp/snitchhiker-announcements.nft";
+    std::fs::write(path, batch).map_err(|e| e.to_string())?;
+    let pid = daemon.pid()?.to_string();
+    let limits = daemon.limit_files("3")?;
+    // Stopped, it reads none of them, however fast they come.
+    run("kill", &["-STOP", &pid])?;
+    let announced = nft(path);
+    run("kill", &["-CONT", &pid])?;
+    announced?;
+    Ok(limits)
+}
+
+/// The queue of one namespace fails, while the daemon has no file descriptor left for a new one. The daemon goes on,
+/// with the host's table in place, tells about it, decides inside the namespace again as soon as it can, and tells
+/// that too.
+pub fn a_lost_queue_is_set_up_again_in_its_namespace() -> Result<(), String> {
+    let mut daemon = Running::start("netns-queue", "mode = \"enforce\"\nno_match = \"deny\"\n")?;
+    namespace("e2e-queue")?;
+    let limits = lose_queue(&daemon, |path| {
+        in_namespace("e2e-queue", &["nft", "-f", path])
+    })?;
+    let lost = eventually(Duration::from_secs(20), || {
+        daemon.ended() || !queue_bound("e2e-queue")
+    });
+    // It is tried again meanwhile, in vain.
+    thread::sleep(Duration::from_millis(2500));
+    let ended = daemon.ended();
+    let table = run("nft", &["list", "table", "inet", "snitchhiker"]);
+    if ended {
+        run("ip", &["netns", "del", "e2e-queue"])?;
+        return Err("the daemon ended with the queue of one namespace".to_owned());
+    }
+    daemon.limit_files(&limits)?;
+    let again = eventually(Duration::from_secs(20), || decided_inside("e2e-queue"));
+    let _ = in_namespace(
+        "e2e-queue",
+        &[
+            "runuser",
+            "-u",
+            "mallory",
+            "--",
+            "curl",
+            "-s",
+            "-m",
+            "1",
+            "http://127.0.0.1:9100/",
+        ],
+    );
+    let mut denied = Vec::new();
+    eventually(Duration::from_secs(5), || {
+        denied = decisions(&daemon, "127.0.0.1:9100").unwrap_or_default();
+        !denied.is_empty()
+    });
+    // Told once it has worked for ten seconds.
+    let mut alerts = String::new();
+    eventually(Duration::from_secs(20), || {
+        alerts = daemon.cli(&["alerts"]).unwrap_or_default();
+        alerts.contains("queue_back")
+    });
+    run("ip", &["netns", "del", "e2e-queue"])?;
+    daemon.stop()?;
+    check(lost, "the namespace's queue didn't fail", &alerts)?;
+    check(
+        table.is_ok(),
+        "the host's table went with the queue of one namespace",
+        &format!("{table:?}"),
+    )?;
+    check(
+        again
+            && denied
+                .iter()
+                .any(|l| l.contains(" deny ") && l.contains("[netns e2e-queue]")),
+        "the daemon doesn't decide inside the namespace again",
+        &format!("bound {again}\n{}", denied.join("\n")),
+    )?;
+    check(
+        alerts.matches("queue_lost").count() == 1 && alerts.matches("queue_back").count() == 1,
+        "the queue that failed didn't raise one alert, and another once it worked",
+        &alerts,
+    )
+}
+
+/// Namespaces added while the daemon has few file descriptors left: enough to find them, for some of them, but not to
+/// decide inside. It does once it can, and tells that it couldn't.
+pub fn a_namespace_that_cant_be_set_up_at_first_is_decided() -> Result<(), String> {
+    // How many it takes to find one and to set its queue up is the daemon's business: all around it are tried.
+    const FREE: std::ops::RangeInclusive<u64> = 4..=10;
+    let daemon = Running::start("netns-first", "mode = \"enforce\"\nno_match = \"deny\"\n")?;
+    let mut undecided = Vec::new();
+    let mut told = 0;
+    for free in FREE {
+        let name = format!("e2e-few{free}");
+        let _ = run("ip", &["netns", "del", &name]);
+        let limits = daemon.leave_files(free)?;
+        run("ip", &["netns", "add", &name])?;
+        let at_once = eventually(Duration::from_millis(1500), || decided_inside(&name));
+        daemon.limit_files(&limits)?;
+        if !eventually(Duration::from_secs(20), || decided_inside(&name)) {
+            undecided.push(free);
+        }
+        let alerts = daemon.cli(&["alerts"])?;
+        told += usize::from(!at_once && alerts.contains(&format!("namespace of {name} fails")));
+        run("ip", &["netns", "del", &name])?;
+    }
+    check(
+        undecided.is_empty(),
+        "the daemon never decides inside namespaces it couldn't set up at first",
+        &format!("with this many file descriptors left: {undecided:?}"),
+    )?;
+    check(
+        told > 0,
+        "nobody was told of a namespace that couldn't be set up",
+        &daemon.cli(&["alerts"])?,
+    )
+}
+
+/// The queue in a rootless container's namespace fails, and can't be set up again: its connections are decided on the
+/// host meanwhile, as the container's, their program unknown. The alert names the container.
+pub fn a_rootless_containers_lost_queue_leaves_it_to_the_host() -> Result<(), String> {
+    podman()?;
+    let daemon = Running::start(
+        "containers-lost",
+        "mode = \"enforce\"\nno_match = \"deny\"\n",
+    )?;
+    podman_rules(&daemon)?;
+    // The address chooses the host's queue, and with it the thread, which has to know the container's helper already: it
+    // can't look at a process without a file descriptor.
+    let exec = |port: u16| {
+        let _ = rootless(&[
+            "exec",
+            "e2e-rootless",
+            "sh",
+            "-c",
+            &format!("'{WGET} http://203.0.113.91:{port}/'"),
+        ]);
+    };
+    // The first connection has the daemon decide inside. Podman may be too busy to say the container's name just then:
+    // another one, as its name is what this is about.
+    let named = (0..5).any(|_| {
+        let _ = rootless(&["rm", "-f", "e2e-rootless"]);
+        let _ = rootless(&["run", "-d", "--name", "e2e-rootless", IMAGE, "sleep", "120"]);
+        exec(8094);
+        eventually(Duration::from_secs(2), || {
+            decisions(&daemon, "203.0.113.91:8094")
+                .is_ok_and(|found| found.iter().any(|l| l.contains("[podman e2e-rootless] ?")))
+        })
+    });
+    check(named, "the container has no name", "")?;
+    let pid = rootless(&["inspect", "-f", "'{{.State.Pid}}'", "e2e-rootless"])?;
+    let inside = |command: &[&str]| run("nsenter", &[&["-t", pid.trim(), "-n"], command].concat());
+    let bound =
+        || inside(&["cat", "/proc/net/netfilter/nfnetlink_queue"]).is_ok_and(|q| !q.is_empty());
+    let decided = || bound() && inside(&["nft", "list", "table", "inet", "snitchhiker"]).is_ok();
+    let first = eventually(Duration::from_secs(10), decided);
+    let limits = lose_queue(&daemon, |path| inside(&["nft", "-f", path]))?;
+    let lost = eventually(Duration::from_secs(20), || !bound());
+    exec(8092);
+    exec(8093);
+    let still = !bound();
+    daemon.limit_files(&limits)?;
+    let again = eventually(Duration::from_secs(20), decided);
+    exec(8093);
+    let _ = rootless(&["rm", "-f", "e2e-rootless"]);
+    thread::sleep(Duration::from_millis(500));
+    let alerts = daemon.cli(&["alerts"])?;
+    check(
+        first && lost && still && again,
+        "the container's queue wasn't set up, lost and set up again",
+        &format!("set up {first}, lost {lost}, still {still}, again {again}\n{alerts}"),
+    )?;
+    let by_name = decisions(&daemon, "203.0.113.91:8092")?;
+    let by_program = decisions(&daemon, "203.0.113.91:8093")?;
+    let has = |found: &[String], action: &str, whose: &str| {
+        found
+            .iter()
+            .any(|l| l.contains(action) && l.contains(whose))
+    };
+    check(
+        has(&by_name, " allow ", "[podman e2e-rootless]")
+            && has(&by_program, " deny ", "[podman e2e-rootless]"),
+        "the host didn't decide the container's connections while its queue was lost",
+        &format!("{}\n{}", by_name.join("\n"), by_program.join("\n")),
+    )?;
+    check(
+        has(&by_program, " allow ", "[podman e2e-rootless] /bin/busybox"),
+        "the daemon doesn't decide inside the container's namespace again",
+        &by_program.join("\n"),
+    )?;
+    check(
+        alerts.contains("namespace of podman container e2e-rootless")
+            && alerts.contains("its connections are decided on the host"),
+        "the alert doesn't say whose queue failed and what holds meanwhile",
+        &alerts,
+    )
+}
+
+/// A prompt about a connection of a namespace that is gone, answered once another namespace is decided inside: the
+/// answer lets nothing through there, though each queue numbers its packets from 1.
+pub fn an_answer_decides_nothing_in_another_namespace() -> Result<(), String> {
+    const RECEIVED: &str = "/tmp/snitchhiker-datagram";
+    let daemon = Running::start(
+        "netns-answer",
+        "mode = \"enforce\"\nno_match = \"ask\"\nno_client = \"deny\"\non_timeout = \"deny\"\n",
+    )?;
+    let mut client = crate::prompts::listening()?;
+    let allow = |client: &mut snitchhiker_client::Client, id| {
+        client
+            .call(v1::request::Method::AnswerPrompt(v1::AnswerPrompt {
+                id,
+                action: v1::Action::Allow.into(),
+                duration: v1::Duration::Once.into(),
+                suggestion: 0,
+                conditions: None,
+                folder: None,
+            }))
+            .map_err(|e| format!("answering: {e}"))
+    };
+    let python = |name: &str, script: &str| {
+        Command::new("ip")
+            .args(["netns", "exec", name, "runuser", "-u", "mallory", "--"])
+            .args(["python3", "-c", script])
+            .spawn()
+            .map_err(|e| e.to_string())
+    };
+    // One datagram: the first packet of its namespace's queue.
+    let send = |name: &str, port: u16| {
+        python(
+            name,
+            &format!(
+                "import socket, time\ns = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\n\
+                 s.sendto(b'x', ('127.0.0.1', {port}))\ntime.sleep(20)"
+            ),
+        )
+    };
+    namespace("e2e-gone")?;
+    let mut first = send("e2e-gone", 9201)?;
+    let gone = crate::prompts::next_prompt(&mut client, 9201)?;
+    run("ip", &["netns", "del", "e2e-gone"])?;
+    let threads = format!(
+        "cat /proc/{}/task/*/comm | grep -q '^netns-[0-9]'",
+        daemon.pid()?
+    );
+    let let_go = eventually(Duration::from_secs(10), || {
+        run("sh", &["-c", &threads]).is_err()
+    });
+    namespace("e2e-next")?;
+    let _ = std::fs::remove_file(RECEIVED);
+    let mut receiver = python(
+        "e2e-next",
+        &format!(
+            "import socket\ns = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\ns.bind(('127.0.0.1', 9202))\n\
+             s.settimeout(20)\ns.recv(1)\nopen('{RECEIVED}', 'w').close()"
+        ),
+    )?;
+    let listens = eventually(Duration::from_secs(5), || {
+        in_namespace("e2e-next", &["ss", "-Huln", "sport = :9202"]).is_ok_and(|s| !s.is_empty())
+    });
+    let mut second = send("e2e-next", 9202)?;
+    let next = crate::prompts::next_prompt(&mut client, 9202)?;
+    allow(&mut client, gone.id)?;
+    let received = || std::path::Path::new(RECEIVED).exists();
+    let leaked = eventually(Duration::from_secs(1), received);
+    allow(&mut client, next.id)?;
+    let answered = eventually(Duration::from_secs(5), received);
+    for child in [&mut first, &mut second, &mut receiver] {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    let _ = std::fs::remove_file(RECEIVED);
+    run("ip", &["netns", "del", "e2e-next"])?;
+    drop(daemon);
+    check(
+        let_go && listens,
+        "the namespaces weren't as this scenario needs them",
+        &format!("the first let go: {let_go}, listening in the next: {listens}"),
+    )?;
+    check(
+        !leaked,
+        "an answer about one namespace let a packet through in another",
+        &format!("{gone:?}\n{next:?}"),
+    )?;
+    check(
+        answered,
+        "the answer about the packet itself didn't let it through",
+        &format!("{next:?}"),
     )
 }
 

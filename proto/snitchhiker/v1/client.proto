@@ -226,6 +226,9 @@ message Status {
   uint32 open_alerts = 10;
   // The oldest event the node keeps (0: none): clients forget what they cached of older ones.
   int64 oldest_seq = 11;
+  // The kernel doesn't let the daemon see programs being executed (its log says why): one that connects and at once
+  // becomes another may pass for it.
+  bool exec_unseen = 12;
 }
 
 enum Mode {
@@ -884,7 +887,8 @@ message SetPolicy {
 message Alert {
   uint64 id = 1;
   uint64 time_ms = 2;
-  // What raised it: crashed, dropped_events, queue_overflow, table_removed, rule_files, dangerous_action, alert_rule.
+  // What raised it: crashed, dropped_events, queue_overflow, queue_lost and queue_back (the queue inside a network
+  // namespace), table_removed, container_net_admin, rule_files, dangerous_action, alert_rule.
   string kind = 3;
   string title = 4;
   string body = 5;
