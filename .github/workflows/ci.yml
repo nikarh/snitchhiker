@@ -18,6 +18,26 @@ env:
   CARGO_INCREMENTAL: 0
 
 jobs:
+  caches:
+    # The caches of a repository share 10 GB: with more, those used longest ago are thrown out, main's too, and what
+    # misses its cache takes many times as long. Those of other branches (GitHub's code scanning makes them, for one) are
+    # deleted when main moves on: every branch can use main's.
+    name: caches of other branches
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - run: |
+          ids=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/caches?per_page=100" \
+            --jq '.actions_caches[] | select(.ref != "refs/heads/main") | .id')
+          for id in ${ids}; do
+            gh api -X DELETE "repos/${GITHUB_REPOSITORY}/actions/caches/${id}" || true
+          done
+        env:
+          GH_TOKEN: ${{ github.token }}
+
   check:
     name: fmt, lint, tests
     runs-on: ubuntu-24.04
@@ -41,6 +61,8 @@ jobs:
       - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
         with:
           install: false
+          # Nothing installed, nothing to keep.
+          cache: false
       # rustfmt, clippy, the host-safe tests, the protocol's lint and compatibility, and every action pinned to a
       # commit and allowed (.github/allowed-actions.txt).
       - run: mise run ci
@@ -69,7 +91,8 @@ jobs:
 
   perf:
     # The performance budgets (plan §11.1): fails when deciding, ingestion or a query is over. On main, to save
-    # runner minutes; `mise run perf` locally before changing the store or the engine.
+    # runner minutes; `mise run perf` locally before changing the store or the engine. Built without a cache: it is done
+    # long before the others, and theirs need the room.
     if: github.event_name != 'pull_request'
     name: performance budgets
     runs-on: ubuntu-24.04
@@ -78,13 +101,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends clang libbpf-dev linux-libc-dev
       - run: rustup toolchain install
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-          key: perf
       - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
         with:
           install: false
+          # Nothing installed, nothing to keep.
+          cache: false
       - run: mise run perf
 
   deny:
@@ -131,16 +152,20 @@ jobs:
             clang libbpf-dev linux-libc-dev libfontconfig-dev libfreetype-dev libwayland-dev libxkbcommon-dev \
             libxkbcommon-x11-dev
       # The provisioned image as e2e/vm.sh makes it (not the distro's own that it is made from), with the key it lets
-      # in: once per version of vm.sh. Saved only when there was none. All the caches of the repository share 10 GB:
-      # with more, those of main are thrown out before they are used.
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
+      # in: once per version of vm.sh. Only main saves it: a pull request takes main's, and one that changes vm.sh makes
+      # its own each time.
+      - if: github.ref == 'refs/heads/main'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with: &image
           path: |
             ~/.cache/snitchhiker-e2e/${{ matrix.distro }}-*.qcow2
             !~/.cache/snitchhiker-e2e/${{ matrix.distro }}-cloud.qcow2
             ~/.cache/snitchhiker-e2e/id_ed25519
             ~/.cache/snitchhiker-e2e/id_ed25519.pub
           key: snitchhiker-e2e-${{ matrix.distro }}-${{ hashFiles('e2e/vm.sh') }}
+      - if: github.ref != 'refs/heads/main'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with: *image
       # The VM boots while the toolchain is set up and the binaries build (e2e/run.sh then waits until it is ready).
       - run: e2e/vm.sh node start
       - run: rustup toolchain install
