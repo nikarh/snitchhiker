@@ -365,6 +365,19 @@ fn longer(pause: Duration) -> Duration {
     (pause * 2).min(RETRY_MOST)
 }
 
+/// The wait before a queue that worked for `lasted` is set up again, where a failed try would be followed by one of
+/// `pause`, and what a failed try is followed by from then on.
+fn pauses_after(lasted: Duration, pause: Duration) -> (Duration, Duration) {
+    if lasted >= HELD {
+        (Duration::ZERO, RETRY)
+    } else if lasted >= RETRY {
+        (Duration::ZERO, pause)
+    } else {
+        // As good as a try that failed.
+        (pause, longer(pause))
+    }
+}
+
 /// Waits for `pause`; whether the namespace ended meanwhile.
 fn ended_meanwhile(ended: &OwnedFd, pause: Duration) -> bool {
     use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
@@ -434,9 +447,9 @@ fn run(daemon: &Arc<Daemon>, source: Source, inode: u64) -> std::io::Result<()> 
     };
     // What the queue failed with, and how long it had worked.
     let mut lost: Option<(std::io::Error, Duration)> = None;
+    let mut pause = RETRY;
     loop {
         let mut first = true;
-        let mut pause = RETRY;
         let (mut monitor, mut queue, writer) = loop {
             let tried = if entered {
                 set_up(&table)
@@ -492,7 +505,9 @@ fn run(daemon: &Arc<Daemon>, source: Source, inode: u64) -> std::io::Result<()> 
         // Unbound first: the new one takes its number.
         drop((monitor, queue));
         let lasted = since.elapsed();
-        if lasted < RETRY && ended_meanwhile(&ended, RETRY) {
+        let wait;
+        (wait, pause) = pauses_after(lasted, pause);
+        if ended_meanwhile(&ended, wait) {
             return Ok(());
         }
         lost = Some((error, lasted));
@@ -763,6 +778,18 @@ mod tests {
         let waits = std::iter::successors(Some(RETRY), |pause| Some(longer(*pause)));
         let seconds: Vec<u64> = waits.take(6).map(|pause| pause.as_secs()).collect();
         assert_eq!(seconds, [1, 2, 4, 8, 10, 10]);
+    }
+
+    #[test]
+    fn a_queue_that_fails_as_soon_as_it_is_set_up_is_tried_less_and_less_often() {
+        let mut pause = RETRY;
+        let mut waits = Vec::new();
+        for lasted in [0, 0, 0, 5, 0, 0, 10, 0].map(Duration::from_secs) {
+            let wait;
+            (wait, pause) = pauses_after(lasted, pause);
+            waits.push(wait.as_secs());
+        }
+        assert_eq!(waits, [1, 2, 4, 0, 8, 10, 0, 1]);
     }
 
     #[test]

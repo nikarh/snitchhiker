@@ -865,7 +865,7 @@ pub fn a_lost_queue_is_set_up_again_in_its_namespace() -> Result<(), String> {
 /// decide inside. It does once it can, and tells that it couldn't.
 pub fn a_namespace_that_cant_be_set_up_at_first_is_decided() -> Result<(), String> {
     // How many it takes to find one and to set its queue up is the daemon's business: all around it are tried.
-    const FREE: std::ops::RangeInclusive<u64> = 4..=10;
+    const FREE: std::ops::RangeInclusive<u64> = 2..=10;
     let daemon = Running::start("netns-first", "mode = \"enforce\"\nno_match = \"deny\"\n")?;
     let mut undecided = Vec::new();
     let mut told = 0;
