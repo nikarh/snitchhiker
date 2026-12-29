@@ -107,8 +107,9 @@ vk run -f build/Dockerfile --context . --net --cpus host --mem 12G -v "$PWD:/src
   /src/build/build.sh /src/out/reproducible
 ```
 
-To update the Ubuntu packages, set `SNAPSHOT` in `build/Dockerfile` to a later date, and update the digest of the base
-image at the same time.
+Nothing updates the versions in `build/Dockerfile` by itself. "Dependencies" in `AGENTS.md` lists what has to change
+together: a tool's version with its checksums, and `SNAPSHOT` (the date of the Ubuntu packages) with the digest of the
+base image.
 
 ## One-time setup
 

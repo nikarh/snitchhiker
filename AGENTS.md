@@ -50,3 +50,14 @@ over a million events.
 - `crates/ui`'s `wayland-client`, `wayland-protocols` and `raw-window-handle` are only there for `submit` in
   `crates/ui/src/activation.rs`, and in the major versions GPUI uses. Drop them, and the unsafe code there, once GPUI has a
   release with `Window::activate_window_with_token` (https://github.com/zed-industries/gpui/pull/899).
+- The tools of the release build are pinned by hand in `build/Dockerfile`, not in `mise.toml`: neither mise nor Dependabot
+  updates them. These change together:
+  - `CARGO_AUDITABLE_VERSION` or `RUSTUP_VERSION`, and the tool's two `sha256` (x86_64 and aarch64). Take them from the
+    digests of cargo-auditable's GitHub release, and from `rustup-init.sha256` beside each `rustup-init`.
+  - The date in the CA bundle's URL, and its checksum.
+  - `SNAPSHOT` (the date of the Ubuntu packages), and the digest of the base image.
+  - The system libraries a crate needs to build: in `build/Dockerfile`, and in the `apt-get install` lists of
+    `.github/workflows/ci.yml`.
+
+  The version of Rust is only in `rust-toolchain.toml`; the image reads it from there. Afterwards the **Reproducible
+  build** workflow has to pass (it runs on pull requests that touch these files).
