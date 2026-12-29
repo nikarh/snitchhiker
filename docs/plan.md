@@ -1609,7 +1609,7 @@ instead of being found in production.
 | Daemon memory | under 50 MB RSS with 10k rules and 1M stored events; flat under sustained load (no growth from churn) |
 | Daemon idle CPU | effectively zero: event-driven, no polling loops |
 | Any storage query | O(log n + k), where k is the page or bucket count requested ([§11.4](#114-storage-every-query-indexed)); under 20 ms on a 10M-event database |
-| Event ingestion | 50k events/s sustained on one writer thread |
+| Event ingestion | 50k events/s sustained on one writer thread (checked against the speed of the machine: less on a slow CI runner) |
 | Clients | 120 fps scrolling over 1M rows; an aggregation over cached data under 50 ms |
 
 ### 11.2 The hot path: packet to verdict
