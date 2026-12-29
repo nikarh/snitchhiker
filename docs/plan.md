@@ -2013,8 +2013,9 @@ the security model, and the GUI framework are proven before the bulk of feature 
         by table name; the daemon keeps no runtime sets, so there are no element changes to make.)*
   - [x] Fail-open and fail-closed policy wiring.
 - [x] **Attribution**
-  - [x] eBPF connect/sendmsg programs, process cache, `/proc` + `SOCK_DIAG` fallback. *(The cache is keyed by pid and
-        start time and read from `/proc` on a miss, never by walking it, so it needs no exec/exit events; a flow the
+  - [x] eBPF connect/sendmsg programs, process cache, `/proc` + `SOCK_DIAG` fallback. *(The cache is keyed by pid,
+        start time and the kernel's count of programs executed, and read from `/proc` on a miss, never by walking it; a
+        hook on exec tells whether what was read is still the program that connected; a flow the
         programs missed is attributed through its socket when one process holds it.)*
   - [x] Process facts: app identity (pacman/dpkg/rpm owner lookups, Snap, Nix, systemd unit; not Flatpak or AppImage,
         whose markers users can make: decision 0014), writable check, sha256 on demand.

@@ -33,7 +33,7 @@ fn split(settings: &str) -> (&str, Option<&str>) {
 }
 
 /// `snitchhikerd` as the installed service unit runs it: with only the capabilities of the unit's bounding set (so a
-/// capability the daemon needs and the unit doesn't grant fails here too), and its malloc arenas.
+/// capability the daemon needs and the unit doesn't grant fails here too), and its malloc settings.
 pub(crate) fn snitchhikerd() -> Command {
     let bounding = run(
         "systemctl",
@@ -62,6 +62,7 @@ pub(crate) fn snitchhikerd() -> Command {
         command
     };
     command.env("MALLOC_ARENA_MAX", "2");
+    command.env("MALLOC_TRIM_THRESHOLD_", "131072");
     command
 }
 
@@ -601,6 +602,167 @@ pub fn reject_fails_at_once() -> Result<(), String> {
         seconds < 1.0 && text.contains("errno 103"),
         "a rejected connection didn't fail at once with ECONNABORTED",
         &text,
+    )
+}
+
+/// A rule until the daemon restarts decides nothing after a restart, from the first connection on.
+pub fn an_until_restart_rule_ends_with_the_daemon() -> Result<(), String> {
+    let settings = "mode = \"enforce\"\nno_match = \"deny\"\n";
+    let mut daemon = Running::start("until-restart", settings)?;
+    let (_listener, port) = listener()?;
+    daemon.cli(&["rules", "add", "allow", "--port", &port.to_string()])?;
+    let rules = daemon.cli(&["rules"])?;
+    daemon.cli(&["rules", "edit", "1", "expires", "until-restart"])?;
+    let before = mallory_connects(port)?;
+    daemon.restart(settings)?;
+    let after = mallory_connects(port)?;
+    let left = daemon.cli(&["rules"])?;
+    daemon.stop()?;
+    check(before, "the rule didn't hold before the restart", &rules)?;
+    check(!after, "the rule still held after the restart", &left)
+}
+
+/// The daemon taking its own tables out when it stops isn't taken for someone else's doing.
+pub fn stopping_is_no_tampering() -> Result<(), String> {
+    let settings = "mode = \"enforce\"\nno_match = \"deny\"\nfail = \"open\"\n";
+    let mut daemon = Running::start("stop-alert", settings)?;
+    for _ in 0..8 {
+        daemon.restart(settings)?;
+    }
+    let alerts = daemon.cli(&["alerts"])?;
+    daemon.stop()?;
+    let tables = run("nft", &["list", "tables"])?;
+    check(
+        !alerts.contains("table_removed"),
+        "stopping raised an alert about the daemon's own table",
+        &alerts,
+    )?;
+    check(
+        !tables.contains("snitchhiker"),
+        "the table was put back while the daemon stopped",
+        &tables,
+    )
+}
+
+/// Another firewall's service flushing the ruleset while the daemon starts, as both do at boot: its table is put back.
+pub fn a_table_removed_during_the_start_is_put_back() -> Result<(), String> {
+    let settings = "mode = \"enforce\"\nno_match = \"deny\"\n";
+    let list = || run("nft", &["list", "table", "inet", "snitchhiker"]);
+    let mut daemon = Running::start("start-flush", settings)?;
+    for round in 0..4 {
+        daemon.stop()?;
+        let flushed = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < deadline {
+                if run("nft", &["delete", "table", "inet", "snitchhiker"]).is_ok() {
+                    return true;
+                }
+            }
+            false
+        });
+        daemon.restart(settings)?;
+        let flushed = flushed.join().unwrap_or(false);
+        thread::sleep(Duration::from_millis(500));
+        let table = list();
+        check(
+            flushed && table.is_ok(),
+            "the table removed during the start wasn't put back",
+            &format!("round {round}, removed {flushed}: {table:?}"),
+        )?;
+    }
+    let alerts = daemon.cli(&["alerts"])?;
+    daemon.stop()?;
+    check(
+        alerts.matches("table_removed").count() == 4,
+        "a table removed during the start didn't raise an alert",
+        &alerts,
+    )
+}
+
+/// The daemon dies, as when the machine is reset, while a firewall change is on trial: the previous one is back at the
+/// next start. A confirmed one stays.
+pub fn a_firewall_on_trial_doesnt_outlive_the_daemon() -> Result<(), String> {
+    let settings = "mode = \"monitor\"\n";
+    let mut daemon = Running::start("trial-restart", settings)?;
+    let path = "/tmp/snitchhiker-trial.toml";
+    std::fs::write(
+        path,
+        "enabled = true\ninput = \"accept\"\nforward = \"accept\"\nrules = []\n",
+    )
+    .map_err(|e| e.to_string())?;
+    let installed =
+        || Ok::<_, String>(run("nft", &["list", "tables"])?.contains("snitchhiker_system"));
+    let on_trial =
+        |daemon: &Running, secs: &str| daemon.cli(&["system", "import", "--trial", secs, path]);
+    // On trial over another one on trial: what comes back is what there was before both.
+    let mut restarted = Vec::new();
+    for confirmed in [false, true] {
+        on_trial(&daemon, "300")?;
+        on_trial(&daemon, "300")?;
+        if confirmed {
+            daemon.cli(&["system", "confirm"])?;
+        }
+        let during = installed()?;
+        daemon.kill()?;
+        daemon.restart(settings)?;
+        restarted.push((during, installed()?));
+    }
+    daemon.cli(&["system", "off"])?;
+    on_trial(&daemon, "10")?;
+    on_trial(&daemon, "10")?;
+    thread::sleep(Duration::from_secs(12));
+    let timed_out = installed()?;
+    // Undone, and turned on for good before the time is up: no trial is left to revert.
+    on_trial(&daemon, "10")?;
+    let history = daemon.cli(&["history", "--limit", "1"])?;
+    let change = history.split_whitespace().next().unwrap_or_default();
+    daemon.cli(&["undo", change])?;
+    let undone = installed()?;
+    daemon.cli(&["system", "on"])?;
+    thread::sleep(Duration::from_secs(12));
+    let kept = installed()?;
+    // fail = closed keeps the tables when the daemon stops, but not one on trial.
+    let closed = "mode = \"monitor\"\nfail = \"closed\"\n";
+    daemon.restart(closed)?;
+    daemon.cli(&["system", "off"])?;
+    on_trial(&daemon, "300")?;
+    daemon.stop()?;
+    let stopped = installed()?;
+    daemon.restart(settings)?;
+    let history = daemon.cli(&["history", "--limit", "20"])?;
+    daemon.stop()?;
+    check(
+        restarted == [(true, false), (true, true)]
+            && !timed_out
+            && !undone
+            && kept
+            && !stopped
+            && history.matches("not confirmed").count() == 3,
+        "a firewall on trial outlived it, or one that wasn't on trial was reverted",
+        &format!(
+            "restarted, unconfirmed then confirmed (on trial, after): {restarted:?}, timed out {timed_out}, undone {undone}, kept {kept}, stopped {stopped}\n{history}"
+        ),
+    )
+}
+
+/// The system firewall turned off by the user stays off, and isn't taken for a table someone else removed.
+pub fn turning_the_system_firewall_off_is_no_tampering() -> Result<(), String> {
+    let mut daemon = Running::start("system-off", "mode = \"monitor\"\n")?;
+    let mut left = 0;
+    for _ in 0..40 {
+        daemon.cli(&["system", "on"])?;
+        daemon.cli(&["system", "off"])?;
+        thread::sleep(Duration::from_millis(20));
+        if run("nft", &["list", "tables"])?.contains("snitchhiker_system") {
+            left += 1;
+        }
+    }
+    let alerts = daemon.cli(&["alerts"])?;
+    daemon.stop()?;
+    check(
+        left == 0 && !alerts.contains("table_removed"),
+        "the system firewall came back after it was turned off",
+        &format!("{left} times of 40\n{alerts}"),
     )
 }
 

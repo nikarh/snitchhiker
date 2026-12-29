@@ -210,6 +210,87 @@ pub fn spoofed_process_name() -> Result<(), String> {
     )
 }
 
+/// A program no rule allows connects and at once becomes one that a rule allows (curl), while another process keeps the
+/// socket and uses it. And a program a rule allows (python), which has connected already, becomes one no rule allows.
+pub fn becoming_an_allowed_program() -> Result<(), String> {
+    let (_first, first) = tcp_listener("127.0.0.1")?;
+    let (listener, port) = tcp_listener("127.0.0.1")?;
+    let daemon = guarded("exec", first)?;
+    for (exe, port) in [("/usr/bin/curl", port), ("glob:/usr/bin/python3*", first)] {
+        daemon.cli(&[
+            "rules",
+            "add",
+            "allow",
+            "--exe",
+            exe,
+            "--port",
+            &port.to_string(),
+        ])?;
+    }
+    thread::sleep(Duration::from_millis(300));
+    control(first)?;
+    // What gets through says `leak`; curl, connecting for itself, says `GET`.
+    let served = thread::spawn(move || {
+        let mut leaks = 0;
+        let mut allowed = 0;
+        listener.set_nonblocking(true).ok();
+        let end = std::time::Instant::now() + Duration::from_secs(12);
+        while std::time::Instant::now() < end {
+            let Ok((mut stream, _)) = listener.accept() else {
+                thread::sleep(Duration::from_millis(5));
+                continue;
+            };
+            stream.set_nonblocking(false).ok();
+            stream
+                .set_read_timeout(Some(Duration::from_millis(300)))
+                .ok();
+            let mut head = [0_u8; 4];
+            match std::io::Read::read_exact(&mut stream, &mut head) {
+                Ok(()) if &head == b"leak" => leaks += 1,
+                Ok(()) => allowed += 1,
+                Err(_) => {}
+            }
+        }
+        (leaks, allowed)
+    });
+    let out = python(&format!(
+        "import os, signal, socket, time
+for attempt in range(20):
+    s = socket.socket()
+    s.setblocking(False)
+    child = os.fork()
+    if child == 0:
+        s.connect_ex(('127.0.0.1', {port}))
+        os.execv('/usr/bin/curl', ['curl', '-s', '-m', '1', '-o', '/dev/null', 'http://127.0.0.1:{port}/'])
+    end = time.monotonic() + 0.3
+    while time.monotonic() < end:
+        try:
+            s.getpeername()
+            time.sleep(attempt / 2000)
+            s.send(b'leak')
+            break
+        except OSError:
+            time.sleep(0.0002)
+    # curl's own connection needs this time too.
+    time.sleep(max(0, end - time.monotonic()))
+    os.kill(child, signal.SIGKILL)
+    os.waitpid(child, 0)
+s = socket.create_connection(('127.0.0.1', {first}), 2)
+s.close()
+os.execv('/usr/bin/curl', ['curl', '-s', '-m', '2', '-o', '/dev/null', '-w', 'port %{{remote_port}}', 'http://127.0.0.1:{first}/'])"
+    ))?;
+    let (leaks, allowed) = served.join().map_err(|_| "the listener panicked")?;
+    let events = daemon.cli(&["events", "--limit", "10"])?;
+    let text = format!("{leaks} leaks, {allowed} from curl itself; {out}\n{events}");
+    check(leaks == 0, "a program passed for the one it became", &text)?;
+    check(allowed > 0, "curl, which a rule allows, was blocked", &text)?;
+    check(
+        !out.contains(&format!("port {first}")),
+        "a program kept the rules of the one it replaced",
+        &text,
+    )
+}
+
 pub fn allowed_path_in_a_private_mount_namespace() -> Result<(), String> {
     let (_target, port) = tcp_listener("127.0.0.1")?;
     let daemon = Running::start("mountns", "mode = \"enforce\"\nno_match = \"deny\"\n")?;

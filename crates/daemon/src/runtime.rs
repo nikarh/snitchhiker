@@ -17,7 +17,9 @@ use snitchhiker_core::engine::{Facts, RuleSet};
 use snitchhiker_core::rule::{Action, Condition, ContextKind, ProcessRef};
 use snitchhiker_ebpf::{Attribution, FlowKey};
 use snitchhiker_netfilter::netlink::{Socket, Writer};
-use snitchhiker_netfilter::nftables::{Table, encode_get_table, encode_install, encode_remove};
+use snitchhiker_netfilter::nftables::{
+    Monitor, Table, encode_get_table, encode_install, encode_remove,
+};
 use snitchhiker_netfilter::packet;
 use snitchhiker_netfilter::queue::{AWAITING_NAME, Packet, Queue, Verdict};
 use snitchhiker_netfilter::sockdiag::{SockDiag, SocketId};
@@ -154,6 +156,8 @@ pub struct Daemon {
     pub shared: Arc<Shared>,
     store: Arc<crate::locked::Locked>,
     table: Table,
+    /// What is to be in place. Held while the tables change, before the store's lock when both are.
+    tables: Mutex<Tables>,
     /// A change of the system firewall waiting to be confirmed.
     trial: Mutex<Trial>,
     /// Paired devices over the network.
@@ -162,12 +166,77 @@ pub struct Daemon {
     pub approvals: crate::approvals::Approvals,
 }
 
-/// A system firewall change on trial: reverted to `previous` at `reverts_at_ms` unless confirmed first.
+/// Who the history says reverted a change that was on trial.
+const NOT_CONFIRMED: &str = "daemon (not confirmed)";
+
+/// The tables the daemon has in place, and puts back when someone removes them.
+struct Tables {
+    /// False once they are taken out for good.
+    kept: bool,
+    /// The system firewall installed, if it is on.
+    system: Option<snitchhiker_core::system::Firewall>,
+}
+
+/// The timer of a system firewall change on trial. The store has the firewall to go back to.
 #[derive(Default)]
 struct Trial {
     /// Counts trials, so a timer only reverts its own.
     generation: u64,
-    pending: Option<(u64, snitchhiker_core::system::Firewall)>,
+    /// When the change is reverted (Unix ms) unless confirmed first.
+    pending: Option<u64>,
+}
+
+/// The system firewall as last set. A change still on trial when the daemon ended was never confirmed: the one before
+/// it is back.
+fn settled_firewall(store: &mut Store) -> Result<snitchhiker_core::system::Firewall, Error> {
+    if let Some(previous) = store.system_trial()? {
+        warn!("the system firewall change wasn't confirmed before the daemon ended: reverting it");
+        let what = crate::system::describe(&store.system_firewall()?, &previous);
+        let batch = store.batch(NOT_CONFIRMED, now_ms())?;
+        store.atomically(|s| s.put_system_firewall(&previous, &what, &batch))?;
+    }
+    Ok(store.system_firewall()?)
+}
+
+impl Tables {
+    /// The daemon's table in place, and `firewall` as last set: a rule the kernel refuses mustn't keep the daemon from
+    /// deciding.
+    fn with_system(firewall: &snitchhiker_core::system::Firewall, config: &Config) -> Self {
+        let mut tables = Self {
+            kept: true,
+            system: None,
+        };
+        if let Err(error) = tables.apply(firewall, config) {
+            error!(%error, "installing the system firewall");
+        }
+        tables
+    }
+
+    /// Makes the kernel's system table what `firewall` says, unless the tables were taken out for good.
+    fn apply(
+        &mut self,
+        firewall: &snitchhiker_core::system::Firewall,
+        config: &Config,
+    ) -> std::io::Result<()> {
+        if !self.kept {
+            return Err(std::io::Error::other("the daemon is stopping"));
+        }
+        crate::system::apply(firewall, config)?;
+        self.system = firewall.enabled.then(|| firewall.clone());
+        Ok(())
+    }
+}
+
+/// Loads the attribution programs; says so when the kernel doesn't let them see programs being executed.
+fn attribution() -> Result<Attribution, Error> {
+    let attribution = Attribution::load()?;
+    if let Some(error) = attribution.exec_error() {
+        warn!(
+            %error,
+            "programs aren't seen being executed: one that connects and at once becomes another may pass for it"
+        );
+    }
+    Ok(attribution)
 }
 
 impl Daemon {
@@ -177,25 +246,25 @@ impl Daemon {
         if let Some(parent) = config.database.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let store = Store::open(&config.database)?;
+        let mut store = Store::open(&config.database)?;
         let blocklists = load_blocklists(&config, &store)?;
+        // The programs first: from the moment the table is in place, every new flow's owner must be known.
+        let attribution = attribution()?;
+        // The queues before the table: a queue another program holds fails the start with nothing put in place.
+        let (queues, writers) = bind_queues(&config)?;
+        // The queues are this daemon's: no other runs. Until-restart rules from before end here, before the rules are
+        // compiled.
+        store.delete_until_restart()?;
         let (rules, mut agents) = compile(&config, &store, &blocklists)?;
         info!(rules = rules.len(), "rules loaded");
         // Agents whose proposals wait, to expire them if the agent ends.
         agents.extend(waiting_agents(&store)?);
-        // The programs first: from the moment the table is in place, every new flow's owner must be known.
-        let attribution = Attribution::load()?;
-        // The queues before the table: a queue another program holds fails the start with nothing put in place.
-        let (queues, writers) = bind_queues(&config)?;
         let table = table_of(&config);
-        install(&table)?;
+        let monitor = install_watched(&table)?;
         info!(queues = config.queues, mode = ?config.mode, "table installed");
         // From here on a failed start takes the tables back out: a daemon that isn't running is never in the way.
         let mut installed = Installed(true);
 
-        // Until-restart rules from before don't apply any more.
-        let mut store = store;
-        store.delete_until_restart()?;
         let (sender, receiver) = sync_channel(EVENT_QUEUE);
         let store = Arc::new(crate::locked::Locked::new(store));
         let policy = Effective::of(&config, &store.lock().policy()?);
@@ -240,18 +309,19 @@ impl Daemon {
                 .name(format!("queue-{number}"))
                 .spawn(move || {
                     if let Err(error) = decide_loop(&shared, queue, offset) {
-                        error!(%error, queue = number, "deciding thread stopped");
+                        queue_lost(number, None, &error);
                     }
                 })?;
         }
         if let Some(number) = shared.config.dns_queue() {
-            let queue = Queue::bind_copying(number, DNS_COPY).map_err(queue_error(number))?;
+            let queue = Queue::bind_copying(number, DNS_COPY, Verdict::Accept)
+                .map_err(queue_error(number))?;
             let shared = Arc::clone(&shared);
             thread::Builder::new()
                 .name("dns".to_owned())
                 .spawn(move || {
                     if let Err(error) = dns_loop(&shared, queue) {
-                        error!(%error, "learning names stopped");
+                        queue_lost(number, None, &error);
                     }
                 })?;
         }
@@ -263,28 +333,32 @@ impl Daemon {
                 .spawn(move || write_loop(&shared, &store, &receiver))?;
         }
         check_marker(&shared, &store.lock());
-        // The system firewall as last set: a rule the kernel refuses mustn't keep the daemon from deciding.
-        let firewall = store.lock().system_firewall()?;
-        if let Err(error) = crate::system::apply(&firewall, &shared.config) {
-            error!(%error, "installing the system firewall");
-        }
+        let firewall = settled_firewall(&mut store.lock())?;
+        let tables = Mutex::new(Tables::with_system(&firewall, &shared.config));
         let daemon = Arc::new(Self {
             shared,
             store,
             table,
+            tables,
             trial: Mutex::new(Trial::default()),
             remote: crate::remote::Remote::default(),
             approvals: crate::approvals::Approvals::default(),
         });
-        daemon.spawn_watches(agents)?;
+        // On a failure the table watch may run already: it mustn't put back what `installed` takes out.
+        let watches = daemon.spawn_watches(agents, monitor);
+        watches.inspect_err(|_| daemon.leave_tables())?;
         installed.0 = false;
         Ok(daemon)
     }
 
     /// The threads that wait for something: prompts timing out, the tables, agents ending, prompts to escalate.
-    fn spawn_watches(self: &Arc<Self>, agents: HashSet<ProcessRef>) -> std::io::Result<()> {
+    fn spawn_watches(
+        self: &Arc<Self>,
+        agents: HashSet<ProcessRef>,
+        monitor: Monitor,
+    ) -> std::io::Result<()> {
         self.spawn_prompt_timeouts()?;
-        self.spawn_table_watch()?;
+        self.spawn_table_watch(monitor)?;
         self.spawn_agent_watch()?;
         self.spawn_blocklist_refresh()?;
         self.shared.packages.watch()?;
@@ -460,8 +534,7 @@ impl Daemon {
     /// Whenever the kernel announces that the daemon's table or the system firewall's was deleted, checks they are
     /// still there: one removed by someone else is put back, with an alert. (The daemon's own reinstalls delete and
     /// create its table in one transaction: by the time their announcement is read, it is there.)
-    fn spawn_table_watch(self: &Arc<Self>) -> std::io::Result<()> {
-        let mut monitor = snitchhiker_netfilter::nftables::Monitor::open()?;
+    fn spawn_table_watch(self: &Arc<Self>, mut monitor: Monitor) -> std::io::Result<()> {
         let daemon = Arc::clone(self);
         thread::Builder::new()
             .name("table-watch".to_owned())
@@ -469,41 +542,68 @@ impl Daemon {
                 let names = [daemon.table.name.as_str(), crate::system::TABLE];
                 loop {
                     match monitor.deleted_any(&names) {
-                        Ok(true) => daemon.check_tables(),
-                        Ok(false) => {}
-                        // Announcements were lost (the socket's buffer overflowed): one may have been a deletion.
-                        Err(error) if error.raw_os_error() == Some(nix::libc::ENOBUFS) => {
-                            daemon.check_tables();
-                        }
+                        Ok(true) => {}
+                        Ok(false) => continue,
                         Err(error) => {
-                            warn!(%error, "following the nftables changes; removed tables are no longer put back");
-                            return;
+                            warn!(%error, "following the nftables changes; trying again");
+                            monitor = loop {
+                                thread::sleep(Duration::from_secs(1));
+                                if let Ok(monitor) = Monitor::open() {
+                                    break monitor;
+                                }
+                            };
                         }
+                    }
+                    // Nothing else would have them looked for again.
+                    let mut failed = Vec::new();
+                    let mut wait = Duration::from_secs(1);
+                    while let Err(error) = daemon.check_tables(&mut failed) {
+                        warn!(%error, ?wait, "checking the nftables tables; trying again");
+                        thread::sleep(wait);
+                        wait = (wait * 2).min(Duration::from_secs(60));
                     }
                 }
             })?;
         Ok(())
     }
 
-    fn check_tables(&self) {
-        let missing = |name: &str| {
-            let mut writer = Writer::new();
-            let sequence = encode_get_table(&mut writer, name, 1);
-            Socket::open()
-                .and_then(|mut socket| socket.transact(&writer, sequence, sequence))
-                .is_err_and(|e| e.raw_os_error() == Some(2))
+    /// Puts back the tables that should be there and aren't, with an alert. Fails if it couldn't tell, or put one back:
+    /// `failed` keeps those an alert already said so of, for the next try.
+    fn check_tables(&self, failed: &mut Vec<&'static str>) -> std::io::Result<()> {
+        let tables = self.tables();
+        if !tables.kept {
+            return Ok(());
+        }
+        let mut told = |which, put_back: &std::io::Result<()>| {
+            if put_back.is_ok() || !failed.contains(&which) {
+                self.raise_table_removed(which, put_back);
+            }
+            if put_back.is_err() {
+                failed.push(which);
+            }
         };
-        if missing(&self.table.name) {
-            let put_back = install(&self.table);
-            self.raise_table_removed("the daemon's", &put_back);
+        let mut result = Ok(());
+        if table_missing(&self.table.name)? {
+            result = install(&self.table);
+            told("the daemon's", &result);
         }
-        let firewall = self.store().system_firewall();
-        if firewall.as_ref().is_ok_and(|f| f.enabled) && missing(crate::system::TABLE) {
-            let put_back = self
-                .apply_system()
-                .map_err(|e| std::io::Error::other(e.to_string()));
-            self.raise_table_removed("the system firewall's", &put_back);
+        if let Some(firewall) = &tables.system
+            && table_missing(crate::system::TABLE)?
+        {
+            let put_back = crate::system::apply(firewall, &self.shared.config);
+            told("the system firewall's", &put_back);
+            result = result.and(put_back);
         }
+        result
+    }
+
+    fn tables(&self) -> std::sync::MutexGuard<'_, Tables> {
+        self.tables.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// From here on nothing puts the tables in place: they are about to be taken out for good.
+    fn leave_tables(&self) {
+        self.tables().kept = false;
     }
 
     fn raise_table_removed(&self, which: &str, put_back: &std::io::Result<()>) {
@@ -646,7 +746,11 @@ impl Daemon {
                     destination_port: socket.id.remote_port,
                 };
                 let owner = self.shared.attribution.owner(&key);
-                let process = owner.and_then(|o| processes.get(o.pid, o.start_boottime));
+                // The program that has the socket now, whichever opened it.
+                let process = owner.and_then(|o| {
+                    let now = snitchhiker_ebpf::FlowOwner { exec_id: None, ..o };
+                    processes.get(&now, || true)
+                });
                 let pid = owner.map_or(0, |o| o.pid);
                 let (sent, read) = bytes.get(&socket.cookie).copied().unwrap_or_default();
                 v1::LiveConnection {
@@ -902,8 +1006,13 @@ impl Daemon {
     /// Reads the rules again and swaps them in.
     /// Makes the kernel's system table what the store says.
     pub fn apply_system(&self) -> Result<(), Error> {
+        let mut tables = self.tables();
         let firewall = self.store().system_firewall()?;
-        crate::system::apply(&firewall, &self.shared.config)?;
+        tables.apply(&firewall, &self.shared.config)?;
+        // An undo ends the trial of what it undid.
+        if self.store().system_trial()?.is_none() {
+            self.trial(None);
+        }
         Ok(())
     }
 
@@ -915,62 +1024,104 @@ impl Daemon {
         app: &str,
         revert_after: Option<Duration>,
     ) -> Result<u64, Error> {
-        let before = self.store().system_firewall()?;
-        // The kernel first: a table it refuses is never recorded.
-        crate::system::apply(firewall, &self.shared.config)?;
-        let what = crate::system::describe(&before, firewall);
-        let recorded = {
-            let mut store = self.store();
-            store.batch(app, now_ms()).and_then(|batch| {
-                store.atomically(|s| s.put_system_firewall(firewall, &what, &batch))
-            })
-        };
-        if let Err(error) = recorded {
-            let _ = crate::system::apply(&before, &self.shared.config);
-            return Err(error.into());
-        }
-        let mut trial = self.trial.lock().unwrap_or_else(PoisonError::into_inner);
-        trial.generation += 1;
-        trial.pending = None;
+        let mut tables = self.tables();
+        self.change_system(&mut tables, firewall, app, revert_after.is_some())?;
         let Some(after) = revert_after else {
             return Ok(0);
         };
         let reverts_at_ms = now_ms() + u64::try_from(after.as_millis()).unwrap_or(u64::MAX);
-        trial.pending = Some((reverts_at_ms, before));
-        let generation = trial.generation;
-        drop(trial);
+        let generation = self.trial(Some(reverts_at_ms));
+        drop(tables);
         let daemon = Arc::clone(self);
         thread::Builder::new()
             .name("system-trial".to_owned())
             .spawn(move || {
                 thread::sleep(after);
-                daemon.revert_system(generation);
+                let mut tables = daemon.tables();
+                if daemon
+                    .trial
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .generation
+                    == generation
+                {
+                    daemon.revert_system(&mut tables);
+                }
             })?;
         Ok(reverts_at_ms)
     }
 
-    /// Reverts trial `generation` if it is still waiting.
-    fn revert_system(self: &Arc<Self>, generation: u64) {
-        let previous = {
-            let mut trial = self.trial.lock().unwrap_or_else(PoisonError::into_inner);
-            if trial.generation != generation {
-                return;
-            }
-            trial.pending.take()
+    /// Changes the system firewall in the kernel and in the store. `tables` is held through both: they get the same one
+    /// of two changes made at once.
+    fn change_system(
+        &self,
+        tables: &mut Tables,
+        firewall: &snitchhiker_core::system::Firewall,
+        app: &str,
+        on_trial: bool,
+    ) -> Result<(), Error> {
+        let (before, tried_over) = {
+            let store = self.store();
+            (store.system_firewall()?, store.system_trial()?)
         };
-        if let Some((_, previous)) = previous {
+        // The kernel first: a table it refuses is never recorded.
+        tables.apply(firewall, &self.shared.config)?;
+        let what = crate::system::describe(&before, firewall);
+        // A trial after another one, not confirmed either: both go back to what was there before the first.
+        let previous = tried_over.as_ref().unwrap_or(&before);
+        let recorded = {
+            let mut store = self.store();
+            store.batch(app, now_ms()).and_then(|batch| {
+                store.atomically(|s| {
+                    s.put_system_firewall(firewall, &what, &batch)?;
+                    if on_trial {
+                        s.put_system_trial(previous)?;
+                    }
+                    Ok(())
+                })
+            })
+        };
+        if let Err(error) = recorded {
+            let _ = tables.apply(&before, &self.shared.config);
+            return Err(error.into());
+        }
+        self.trial(None);
+        Ok(())
+    }
+
+    /// Ends the timer of the trial there was, and has `reverts_at_ms` be the next one's. Returns its generation.
+    fn trial(&self, reverts_at_ms: Option<u64>) -> u64 {
+        let mut trial = self.trial.lock().unwrap_or_else(PoisonError::into_inner);
+        trial.generation += 1;
+        trial.pending = reverts_at_ms;
+        trial.generation
+    }
+
+    /// Puts back the system firewall there was before the one on trial, if one is.
+    fn revert_system(&self, tables: &mut Tables) {
+        let previous = self.store().system_trial();
+        let reverted = previous.map_err(Error::from).and_then(|previous| {
+            let Some(previous) = previous else {
+                return Ok(());
+            };
             warn!("the system firewall change wasn't confirmed in time: reverting it");
-            if let Err(error) = self.set_system(&previous, "daemon (not confirmed)", None) {
-                error!(%error, "reverting the system firewall");
-            }
+            self.change_system(tables, &previous, NOT_CONFIRMED, false)
+        });
+        if let Err(error) = reverted {
+            error!(%error, "reverting the system firewall");
         }
     }
 
     /// Confirms the change on trial; false when none waits.
-    pub fn confirm_system(&self) -> bool {
-        let mut trial = self.trial.lock().unwrap_or_else(PoisonError::into_inner);
-        trial.generation += 1;
-        trial.pending.take().is_some()
+    pub fn confirm_system(&self) -> Result<bool, Error> {
+        // No other change starts a trial meanwhile.
+        let _tables = self.tables();
+        if self.system_reverts_at() == 0 {
+            return Ok(false);
+        }
+        self.store().end_system_trial()?;
+        self.trial(None);
+        Ok(true)
     }
 
     /// When the change on trial reverts (Unix ms); 0 for none.
@@ -979,8 +1130,7 @@ impl Daemon {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .pending
-            .as_ref()
-            .map_or(0, |(at, _)| *at)
+            .unwrap_or(0)
     }
 
     /// Applies the policy as the store has it (after a client changed it, or an undo).
@@ -1053,8 +1203,11 @@ impl Daemon {
         thread::sleep(Duration::from_millis(300));
         let _ = std::fs::remove_file(config_marker(&self.shared.config));
         if self.shared.config.fail == Fail::Open || !clean {
+            self.leave_tables();
             remove_tables(&self.table.name);
         } else {
+            // Nobody could confirm it, or be let back in, until then.
+            self.revert_system(&mut self.tables());
             info!("fail = closed: the tables stay until the daemon is back");
         }
         info!(
@@ -1162,7 +1315,7 @@ fn bind_queues(
     for offset in 0..config.queues {
         let number = config.queue + offset;
         // The start of a connection's first data too: what names it (`late`).
-        let queue = Queue::bind_copying(number, snitchhiker_netfilter::queue::START)
+        let queue = Queue::bind_copying(number, snitchhiker_netfilter::queue::START, Verdict::Drop)
             .map_err(queue_error(number))?;
         writers.push(queue.verdict_writer()?);
         queues.push(queue);
@@ -1180,6 +1333,14 @@ fn queue_error(number: u16) -> impl Fn(std::io::Error) -> Error {
             Error::Io(error)
         }
     }
+}
+
+/// Ends the daemon, for the service to restart it: a queue nobody reads would hold its packets forever while a verdict
+/// writer keeps it bound, and let them pass once unbound, if its table has bypass. `netns` is the network namespace's
+/// inode, for a queue in another than the host's.
+pub fn queue_lost(number: u16, netns: Option<u64>, error: &Error) -> ! {
+    error!(%error, queue = number, netns, "a queue's thread failed: stopping");
+    std::process::exit(1)
 }
 
 /// The daemon's table, as its configuration has it.
@@ -1215,6 +1376,25 @@ fn install(table: &Table) -> std::io::Result<()> {
     let mut writer = Writer::new();
     let batch = encode_install(&mut writer, table, 1);
     socket.transact(&writer, batch.first, batch.last)
+}
+
+/// Installs the daemon's table. The monitor returned is opened before: it reports a removal of the table from the moment
+/// the table is in place.
+fn install_watched(table: &Table) -> std::io::Result<Monitor> {
+    let monitor = Monitor::open()?;
+    install(table)?;
+    Ok(monitor)
+}
+
+/// Whether there is no table `name` in this thread's network namespace.
+pub fn table_missing(name: &str) -> std::io::Result<bool> {
+    let mut writer = Writer::new();
+    let sequence = encode_get_table(&mut writer, name, 1);
+    match Socket::open()?.transact(&writer, sequence, sequence) {
+        Ok(()) => Ok(false),
+        Err(error) if error.raw_os_error() == Some(nix::libc::ENOENT) => Ok(true),
+        Err(error) => Err(error),
+    }
 }
 
 /// Takes the daemon's tables out (its own, `name`, and the system firewall's), saying what it couldn't. Removing a
@@ -1634,7 +1814,8 @@ pub(crate) fn decide(
     if never_decided(shared, owner.map(|o| o.pid), queued, headers.protocol) {
         return Decided::verdict(Verdict::Accept);
     }
-    let process = owner.and_then(|owner| processes.get(owner.pid, owner.start_boottime));
+    let same_program = || owner.is_none_or(|o| shared.attribution.same_program(&o));
+    let process = owner.and_then(|o| processes.get(&o, same_program));
     let now = now_ms();
     // The user as the kernel recorded it when the socket was opened (the queue's uid is the socket's owner, for
     // packets the attribution programs didn't see).
@@ -1666,11 +1847,13 @@ pub(crate) fn decide(
     let named = (netns != shared.netns)
         .then(|| shared.namespaces.named(u64::from(netns)))
         .flatten();
-    // Hashed only while a rule pins a binary.
+    // Hashed only while a rule pins a binary; the hash of what the process runs now, so of no use once that is
+    // another program.
     let sha256 = process
         .as_ref()
         .filter(|_| shared.rules.load().needs_sha256())
-        .and_then(|p| crate::process::sha256_of(p.pid));
+        .and_then(|p| crate::process::sha256_of(p.pid))
+        .filter(|_| same_program());
     if let Some(found) = container.as_deref() {
         note_net_admin(shared, found);
     }

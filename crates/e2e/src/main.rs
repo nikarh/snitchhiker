@@ -50,6 +50,14 @@ const SCENARIOS: &[Scenario] = &[
         "queue/unbound-with-bypass-fails-open",
         queue::unbound_with_bypass_fails_open,
     ),
+    (
+        "queue/goes-on-after-overflow",
+        queue::goes_on_after_overflow,
+    ),
+    (
+        "queue/bound-under-traffic-holds-nothing-unknown",
+        queue::bound_under_traffic_holds_nothing_unknown,
+    ),
     ("attribution/tcp-v4", attribution::tcp_v4),
     ("attribution/tcp-v6", attribution::tcp_v6),
     ("attribution/udp-sendto", attribution::udp_sendto),
@@ -158,6 +166,26 @@ const SCENARIOS: &[Scenario] = &[
         agents::envelopes_approve_and_muting_denies,
     ),
     ("daemon/enforces-rules", daemon::enforces_rules),
+    (
+        "daemon/an-until-restart-rule-ends-with-the-daemon",
+        daemon::an_until_restart_rule_ends_with_the_daemon,
+    ),
+    (
+        "daemon/stopping-is-no-tampering",
+        daemon::stopping_is_no_tampering,
+    ),
+    (
+        "daemon/a-table-removed-during-the-start-is-put-back",
+        daemon::a_table_removed_during_the_start_is_put_back,
+    ),
+    (
+        "daemon/a-firewall-on-trial-doesnt-outlive-the-daemon",
+        daemon::a_firewall_on_trial_doesnt_outlive_the_daemon,
+    ),
+    (
+        "daemon/turning-the-system-firewall-off-is-no-tampering",
+        daemon::turning_the_system_firewall_off_is_no_tampering,
+    ),
     (
         "daemon/alerts-reach-the-webhook-signed",
         daemon::alerts_reach_the_webhook_signed,
@@ -308,6 +336,10 @@ const SCENARIOS: &[Scenario] = &[
         escape::non_dumpable_process_is_not_root,
     ),
     (
+        "escape/becoming-an-allowed-program",
+        escape::becoming_an_allowed_program,
+    ),
+    (
         "escape/allowed-path-in-a-private-mount-namespace",
         escape::allowed_path_in_a_private_mount_namespace,
     ),
@@ -374,6 +406,18 @@ const SCENARIOS: &[Scenario] = &[
     (
         "containers/a-named-namespaces-traffic-is-decided-inside-it",
         containers::a_named_namespaces_traffic_is_decided_inside_it,
+    ),
+    (
+        "containers/a-name-for-the-hosts-namespace-leaves-its-table",
+        containers::a_name_for_the_hosts_namespace_leaves_its_table,
+    ),
+    (
+        "containers/a-namespace-that-loses-one-of-two-names-stays-decided",
+        containers::a_namespace_that_loses_one_of_two_names_stays_decided,
+    ),
+    (
+        "containers/the-packaged-service-sees-the-first-named-namespace",
+        containers::the_packaged_service_sees_the_first_named_namespace,
     ),
     (
         "containers/a-vm-on-a-bridge-is-decided-by-its-name",

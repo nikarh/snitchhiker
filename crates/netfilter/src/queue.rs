@@ -10,7 +10,7 @@ use std::os::fd::AsFd as _;
 use netlink_sys::{Socket as RawSocket, SocketAddr, protocols::NETLINK_NETFILTER};
 
 use crate::netlink::{
-    AF_UNSPEC, NFGENMSG_LEN, NFNL_SUBSYS_QUEUE, NLM_F_ACK, NLMSG_ERROR, Writer, ack_error,
+    AF_UNSPEC, ENOBUFS, NFGENMSG_LEN, NFNL_SUBSYS_QUEUE, NLM_F_ACK, NLMSG_ERROR, Writer, ack_error,
     attributes, messages,
 };
 
@@ -103,11 +103,13 @@ impl Queue {
     /// Binds queue `number`. When the queue is full the kernel drops new packets: overflow never lets traffic
     /// through (`NFQA_CFG_F_FAIL_OPEN` is explicitly cleared), so flooding the queue cannot open the firewall.
     pub fn bind(number: u16) -> io::Result<Self> {
-        Self::bind_copying(number, HEADERS)
+        Self::bind_copying(number, HEADERS, Verdict::Drop)
     }
 
-    /// Like [`Queue::bind`], copying up to `copy_range` bytes of each packet (for queues that read payloads).
-    pub fn bind_copying(number: u16, copy_range: u32) -> io::Result<Self> {
+    /// Like [`Queue::bind`], copying up to `copy_range` bytes of each packet (for queues that read payloads). Packets
+    /// that come before the queue is set up get the verdict `early`, unseen: without one they would be held for as
+    /// long as it is bound.
+    pub fn bind_copying(number: u16, copy_range: u32, early: Verdict) -> io::Result<Self> {
         let mut socket = RawSocket::new(NETLINK_NETFILTER)?;
         socket.bind_auto()?;
         socket.connect(&SocketAddr::new(0, 0))?;
@@ -123,21 +125,26 @@ impl Queue {
             send: Writer::new(),
             sequence: 0,
         };
-        queue.configure(|w| {
+        queue.configure(early, |w| {
             // `struct nfqnl_msg_config_cmd`: command, padding, protocol family (ignored since Linux 3.8).
             let [pf_high, pf_low] = u16::from(AF_UNSPEC).to_be_bytes();
             w.attribute(NFQA_CFG_CMD, &[NFQNL_CFG_CMD_BIND, 0, pf_high, pf_low]);
         })?;
-        queue.configure(|w| {
+        queue.configure(early, |w| {
+            w.u32_be(NFQA_CFG_MASK, NFQA_CFG_F_FAIL_OPEN | NFQA_CFG_F_UID_GID);
+            w.u32_be(NFQA_CFG_FLAGS, NFQA_CFG_F_UID_GID);
+        })?;
+        // Last: the kernel sends packets from the moment it has a copy mode.
+        queue.configure(early, |w| {
             // `struct nfqnl_msg_config_params`: copy range, copy mode.
             let [a, b, c, d] = copy_range.to_be_bytes();
             w.attribute(NFQA_CFG_PARAMS, &[a, b, c, d, NFQNL_COPY_PACKET]);
             w.u32_be(NFQA_CFG_QUEUE_MAXLEN, MAX_LENGTH);
         })?;
-        queue.configure(|w| {
-            w.u32_be(NFQA_CFG_MASK, NFQA_CFG_F_FAIL_OPEN | NFQA_CFG_F_UID_GID);
-            w.u32_be(NFQA_CFG_FLAGS, NFQA_CFG_F_UID_GID);
-        })?;
+        // The kernel drops and counts the packets the receive buffer has no room for. Without this it would also fail
+        // the next read, and drop every packet until the buffer is empty. Only now: losing an acknowledgement of the
+        // configuration must fail the bind.
+        queue.socket.set_no_enobufs(true)?;
         Ok(queue)
     }
 
@@ -146,7 +153,11 @@ impl Queue {
         self.number
     }
 
-    fn configure(&mut self, attributes: impl FnOnce(&mut Writer)) -> io::Result<()> {
+    fn configure(
+        &mut self,
+        early: Verdict,
+        attributes: impl FnOnce(&mut Writer),
+    ) -> io::Result<()> {
         self.sequence = self.sequence.wrapping_add(1);
         self.send.clear();
         let message = self.send.begin(
@@ -162,6 +173,10 @@ impl Queue {
         loop {
             self.receive.clear();
             self.socket.recv(&mut self.receive, 0)?;
+            for packet in parse(&self.receive) {
+                encode_verdict(&mut self.send, self.number, packet.id, early);
+                self.socket.send(self.send.bytes(), 0)?;
+            }
             for message in messages(&self.receive) {
                 if message.kind == NLMSG_ERROR && message.sequence == self.sequence {
                     return match ack_error(message.body) {
@@ -173,10 +188,17 @@ impl Queue {
         }
     }
 
-    /// Blocks until the kernel sends packets, and returns them (often one, sometimes a burst).
+    /// Blocks until the kernel sends packets, and returns them (often one, sometimes a burst; none when the wait was
+    /// interrupted or the receive buffer overflowed, which only loses the packets it had no room for).
     pub fn receive(&mut self) -> io::Result<impl Iterator<Item = Packet<'_>>> {
         self.receive.clear();
-        self.socket.recv(&mut self.receive, 0)?;
+        match self.socket.recv(&mut self.receive, 0) {
+            Ok(_) => {}
+            Err(error)
+                if error.kind() == io::ErrorKind::Interrupted
+                    || error.raw_os_error() == Some(ENOBUFS) => {}
+            Err(error) => return Err(error),
+        }
         Ok(parse(&self.receive))
     }
 

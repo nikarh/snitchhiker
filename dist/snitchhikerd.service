@@ -32,6 +32,9 @@ MemoryMax=384M
 LimitNOFILE=16384
 # Two malloc arenas rather than one per thread: memory one thread freed serves the others instead of staying resident.
 Environment=MALLOC_ARENA_MAX=2
+# Keep glibc's trim and mmap thresholds at 128 KiB. By default glibc can raise the trim threshold to 64 MiB, and the
+# daemon could then keep about 30 MB of unused memory after the start.
+Environment=MALLOC_TRIM_THRESHOLD_=131072
 RuntimeDirectory=snitchhiker
 RuntimeDirectoryMode=0755
 StateDirectory=snitchhiker

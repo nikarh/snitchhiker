@@ -84,6 +84,7 @@ struct sockaddr_in6 {
 struct task_struct {
 	struct task_struct *group_leader;
 	__u64 start_boottime;
+	__u64 self_exec_id;
 } __attribute__((preserve_access_index));
 
 struct msghdr {
@@ -103,7 +104,7 @@ struct flow_key {
 	__u8 daddr[16];
 };
 
-// Who opened it. 64 bytes, no padding.
+// Who opened it. 72 bytes, no padding.
 struct flow_owner {
 	__u64 cgroup;
 	// The socket's cookie: its key in `bytes`.
@@ -117,6 +118,9 @@ struct flow_owner {
 	__u32 uid;
 	__u32 gid;
 	char comm[16];
+	// How many programs the process has executed, as the kernel counts them: with the pid and the start time, it
+	// identifies the program, which another replaces when the process executes one.
+	__u64 exec_id;
 };
 
 struct {
@@ -125,6 +129,20 @@ struct {
 	__type(key, struct flow_key);
 	__type(value, struct flow_owner);
 } flows SEC(".maps");
+
+// The program a process is about to become: its start time, and what its `self_exec_id` will be.
+struct program {
+	__u64 start_boottime;
+	__u64 exec_id;
+};
+
+// By pid, the processes that executed a program lately.
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, 65536);
+	__type(key, __u32);
+	__type(value, struct program);
+} programs SEC(".maps");
 
 // Bytes a socket sent and its program read, by socket cookie.
 struct socket_bytes {
@@ -165,6 +183,7 @@ static __always_inline void record(struct flow_key *key, struct sock *sk)
 	owner.ktime = bpf_ktime_get_ns();
 	struct task_struct *task = (struct task_struct *)bpf_get_current_task();
 	owner.start_boottime = BPF_CORE_READ(task, group_leader, start_boottime);
+	owner.exec_id = BPF_CORE_READ(task, group_leader, self_exec_id);
 	owner.tgid = pid_tgid >> 32;
 	owner.tid = (__u32)pid_tgid;
 	owner.uid = (__u32)uid_gid;
@@ -246,6 +265,23 @@ SEC("fentry/udpv6_sendmsg")
 int BPF_PROG(on_udpv6_sendmsg, struct sock *sk, struct msghdr *msg)
 {
 	return on_udp(sk, msg);
+}
+
+// The kernel's step from one program to the next, before anything of the new one shows in /proc: what was read there
+// about a process is still about the program that opened a flow as long as no later one is recorded here.
+SEC("fentry/begin_new_exec")
+int BPF_PROG(on_exec)
+{
+	struct task_struct *task = (struct task_struct *)bpf_get_current_task();
+	__u32 tgid = bpf_get_current_pid_tgid() >> 32;
+	struct program program = {
+		// A thread that executes a program takes its process's place, start time included.
+		.start_boottime = BPF_CORE_READ(task, group_leader, start_boottime),
+		.exec_id = BPF_CORE_READ(task, self_exec_id) + 1,
+	};
+
+	bpf_map_update_elem(&programs, &tgid, &program, BPF_ANY);
+	return 0;
 }
 
 static __always_inline void count(struct sock *sk, __u64 sent, __u64 received)

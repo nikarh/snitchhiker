@@ -1,8 +1,9 @@
 //! What the daemon knows about the process behind a connection, read from `/proc` and cached.
 //!
-//! Entries are keyed by pid *and* start time (from the attribution programs, so a hit reads nothing from `/proc`);
-//! on a miss the process in `/proc` must have exactly that start time, so a pid reused by a new process is never
-//! given the old one's facts.
+//! Entries are keyed by pid, start time and count of programs executed (from the attribution programs, so a hit reads
+//! nothing from `/proc`). On a miss the process in `/proc` must have exactly that start time, so a pid reused by a new
+//! process is never given the old one's facts, and must not have executed another program since its flow opened: a
+//! process that connects and then becomes an allowed program would pass for it.
 
 use std::collections::HashMap;
 use std::fs;
@@ -11,6 +12,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use snitchhiker_core::rule::{ContextKind, ProcessRef};
+use snitchhiker_ebpf::FlowOwner;
 
 /// The unit of the start time in `/proc/<pid>/stat`: clock ticks of `USER_HZ`, 100 on Linux (fixed for
 /// userspace whatever the kernel's tick rate).
@@ -65,7 +67,7 @@ impl HostNamespaces {
 pub struct ProcessCache {
     host: HostNamespaces,
     packages: Option<Arc<crate::apps::Packages>>,
-    entries: HashMap<(u32, u64), (u64, Arc<ProcessInfo>)>,
+    entries: HashMap<(u32, u64, u64), (u64, Arc<ProcessInfo>)>,
     homes: HashMap<u32, Option<Arc<str>>>,
     clock: u64,
 }
@@ -91,11 +93,19 @@ impl ProcessCache {
         }
     }
 
-    /// The process `pid` that started at `start_boottime` (nanoseconds since boot), if it still exists.
-    pub fn get(&mut self, pid: u32, start_boottime: u64) -> Option<Arc<ProcessInfo>> {
-        let start = start_boottime / NANOS_PER_TICK;
+    /// The process that opened a flow, as it was then: `None` when it is gone, or when it runs another program now
+    /// (`same_program`, asked after reading, says no: [`snitchhiker_ebpf::Attribution::same_program`]).
+    pub fn get(
+        &mut self,
+        owner: &FlowOwner,
+        same_program: impl FnOnce() -> bool,
+    ) -> Option<Arc<ProcessInfo>> {
+        let pid = owner.pid;
+        let start = owner.start_boottime / NANOS_PER_TICK;
+        // A flow the programs didn't record doesn't say which program opened it: read each time, as it is now.
+        let key = owner.exec_id.map(|exec_id| (pid, start, exec_id));
         self.clock += 1;
-        if let Some((used, info)) = self.entries.get_mut(&(pid, start)) {
+        if let Some((used, info)) = key.and_then(|key| self.entries.get_mut(&key)) {
             *used = self.clock;
             return Some(Arc::clone(info));
         }
@@ -104,11 +114,16 @@ impl ProcessCache {
             return None;
         }
         let info = Arc::new(self.read(pid, start)?);
+        if !same_program() {
+            return None;
+        }
+        let Some(key) = key else {
+            return Some(info);
+        };
         if self.entries.len() >= CAPACITY {
             self.evict();
         }
-        self.entries
-            .insert((pid, start), (self.clock, Arc::clone(&info)));
+        self.entries.insert(key, (self.clock, Arc::clone(&info)));
         Some(info)
     }
 
@@ -256,23 +271,60 @@ pub fn writable_by_others(pid: u32) -> bool {
     writable_by_others_path(&format!("/proc/{pid}/exe"))
 }
 
-/// Executables' SHA-256s by file version (device, inode, size, modification time): each binary is read once.
+/// SHA-256s by file version: each file is read once.
 static HASHES: std::sync::Mutex<Option<HashMap<FileVersion, Arc<str>>>> =
     std::sync::Mutex::new(None);
-/// A file's device, inode, size and modification time.
-type FileVersion = (u64, u64, u64, i64);
 /// Versions remembered at most.
 const HASHED: usize = 1024;
+/// How long ago a file must have changed for its hash to be remembered: two writes closer than the clock file systems
+/// stamp them with (some milliseconds) leave the same change time.
+const SETTLED: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// What a file's content is remembered by: its device, inode, size and change time. Not its modification time, which
+/// the file's owner may set to anything after writing to it; the change time is the kernel's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct FileVersion {
+    dev: u64,
+    ino: u64,
+    size: u64,
+    changed: (i64, i64),
+}
+
+impl FileVersion {
+    fn of(file: &fs::File) -> Option<Self> {
+        let meta = file.metadata().ok()?;
+        Some(Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            size: meta.size(),
+            changed: (meta.ctime(), meta.ctime_nsec()),
+        })
+    }
+
+    /// Whether the last change is old enough that another one would have a later time.
+    fn settled(&self) -> bool {
+        let (Ok(seconds), Ok(nanos)) =
+            (u64::try_from(self.changed.0), u32::try_from(self.changed.1))
+        else {
+            return false;
+        };
+        std::time::SystemTime::UNIX_EPOCH
+            .checked_add(std::time::Duration::new(seconds, nanos))
+            .and_then(|changed| changed.elapsed().ok())
+            .is_some_and(|age| age >= SETTLED)
+    }
+}
 
 /// The SHA-256 (lowercase hex) of the executable process `pid` runs, read through `/proc/<pid>/exe` (the very file,
 /// wherever it is).
 #[must_use]
 pub fn sha256_of(pid: u32) -> Option<Arc<str>> {
-    use sha2::Digest as _;
-    use std::io::Read as _;
-    let path = format!("/proc/{pid}/exe");
-    let meta = fs::metadata(&path).ok()?;
-    let version = (meta.dev(), meta.ino(), meta.size(), meta.mtime());
+    sha256_of_file(&mut fs::File::open(format!("/proc/{pid}/exe")).ok()?)
+}
+
+/// The SHA-256 (lowercase hex) of `file`, just opened. `None` when it changes while it is read.
+fn sha256_of_file(file: &mut fs::File) -> Option<Arc<str>> {
+    let version = FileVersion::of(file)?;
     let hashes = HASHES
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -280,34 +332,31 @@ pub fn sha256_of(pid: u32) -> Option<Arc<str>> {
         return Some(Arc::clone(hash));
     }
     drop(hashes);
-    let mut file = fs::File::open(&path).ok()?;
-    let mut hasher = sha2::Sha256::new();
-    let mut buffer = vec![0_u8; 64 * 1024];
-    loop {
-        let n = file.read(&mut buffer).ok()?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(buffer.get(..n)?);
+    let hash: Arc<str> = Arc::from(hex(&crate::peer::sha256(file).ok()?));
+    if FileVersion::of(file)? != version {
+        return None;
     }
-    let hex = hasher
-        .finalize()
+    if version.settled() {
+        let mut hashes = HASHES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let hashes = hashes.get_or_insert_with(HashMap::new);
+        if hashes.len() >= HASHED {
+            hashes.clear();
+        }
+        hashes.insert(version, Arc::clone(&hash));
+    }
+    Some(hash)
+}
+
+fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    bytes
         .iter()
-        .fold(String::with_capacity(64), |mut hex, b| {
-            use std::fmt::Write as _;
+        .fold(String::with_capacity(bytes.len() * 2), |mut hex, b| {
             let _ = write!(hex, "{b:02x}");
             hex
-        });
-    let hash: Arc<str> = Arc::from(hex.as_str());
-    let mut hashes = HASHES
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let hashes = hashes.get_or_insert_with(HashMap::new);
-    if hashes.len() >= HASHED {
-        hashes.clear();
-    }
-    hashes.insert(version, Arc::clone(&hash));
-    Some(hash)
+        })
 }
 
 /// Whether a user other than root can replace the file at `path` (it is theirs, or group or world writable).
@@ -371,19 +420,67 @@ mod tests {
         });
         let mut cache = ProcessCache::new(host);
         let pid = std::process::id();
-        let start = start_time(pid).unwrap() * NANOS_PER_TICK;
-        let me = cache.get(pid, start).unwrap();
+        let owner = FlowOwner {
+            cgroup: 0,
+            cookie: 0,
+            ktime: 0,
+            start_boottime: start_time(pid).unwrap() * NANOS_PER_TICK,
+            pid,
+            tid: pid,
+            uid: 0,
+            gid: 0,
+            comm: [0; 16],
+            exec_id: Some(1),
+        };
+        // It became another program while it was read: nothing is known of the one that connected.
+        assert_eq!(cache.get(&owner, || false), None);
+        let me = cache.get(&owner, || true).unwrap();
         assert_eq!(me.pid, pid);
         assert!(me.exe.contains("snitchhiker_daemon") || me.exe.contains("snitchhiker-daemon"));
-        let again = cache.get(pid, start).unwrap();
+        // Remembered: what it became since doesn't matter.
+        let again = cache.get(&owner, || false).unwrap();
         assert!(Arc::ptr_eq(&me, &again));
+        // The next program it executes is read anew, and so is a flow that names none.
+        for exec_id in [Some(2), None, None] {
+            let next = FlowOwner { exec_id, ..owner };
+            assert!(!Arc::ptr_eq(&me, &cache.get(&next, || true).unwrap()));
+        }
         // Another start time is another process: not this one.
-        assert!(cache.get(pid, start + NANOS_PER_TICK).is_none());
+        let other = FlowOwner {
+            start_boottime: owner.start_boottime + NANOS_PER_TICK,
+            ..owner
+        };
+        assert_eq!(cache.get(&other, || true), None);
     }
 
     #[test]
     fn stat_fields_survive_odd_names() {
         // Field 4 (ppid) of this process is readable whatever its name.
         assert!(parent(std::process::id()).is_some());
+    }
+
+    #[test]
+    fn a_file_rewritten_in_place_has_a_new_hash() {
+        let path = std::env::temp_dir().join(format!("snitchhiker-hash-{}", std::process::id()));
+        let hash = || sha256_of_file(&mut fs::File::open(&path).unwrap()).unwrap();
+        fs::write(&path, "print(1)").unwrap();
+        // Old enough to be remembered.
+        std::thread::sleep(SETTLED + std::time::Duration::from_millis(100));
+        let version = FileVersion::of(&fs::File::open(&path).unwrap()).unwrap();
+        assert!(version.settled());
+        let before = hash();
+        assert_eq!(hash(), before);
+        // The same size, and the modification time put back.
+        let modified = fs::metadata(&path).unwrap().modified().unwrap();
+        fs::write(&path, "print(2)").unwrap();
+        let file = fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(modified).unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), modified);
+        // Just changed: not remembered yet, and still right after another write.
+        let after = hash();
+        assert_ne!(after, before);
+        fs::write(&path, "print(3)").unwrap();
+        assert_ne!(hash(), after);
+        fs::remove_file(&path).unwrap();
     }
 }

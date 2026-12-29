@@ -573,6 +573,16 @@ pub fn a_named_namespaces_traffic_is_decided_inside_it() -> Result<(), String> {
     };
     curl(9100);
     curl(9101);
+    let nft = |commands: &str| run("ip", &["netns", "exec", "e2e-ns", "nft", commands]);
+    // The daemon's table is of the inet family: another's of that name is none of its business.
+    let other = nft("add table ip snitchhiker").and_then(|_| nft("delete table ip snitchhiker"));
+    thread::sleep(Duration::from_millis(500));
+    let alerts = daemon.cli(&["alerts"])?;
+    // An empty table of the same name in place of the daemon's.
+    let replaced = nft("delete table inet snitchhiker; add table inet snitchhiker");
+    thread::sleep(Duration::from_millis(500));
+    let restored = nft("list table inet snitchhiker");
+    let told = daemon.cli(&["alerts"])?;
     run("ip", &["netns", "del", "e2e-ns"])?;
     thread::sleep(Duration::from_millis(500));
     let denied = decisions(&daemon, "127.0.0.1:9100")?;
@@ -599,6 +609,124 @@ pub fn a_named_namespaces_traffic_is_decided_inside_it() -> Result<(), String> {
             || log.contains("deciding inside a network namespace"),
         "the daemon didn't start deciding inside the namespace",
         &found,
+    )?;
+    // Its own installing of the table there is announced as a deletion too.
+    check(
+        other.is_ok() && !alerts.contains("table_removed"),
+        "the daemon took its own table, or one of another family, for one that was removed",
+        &format!("{other:?}\n{alerts}"),
+    )?;
+    check(
+        replaced.is_ok()
+            && restored.as_ref().is_ok_and(|table| table.contains("queue"))
+            && told.contains("table_removed"),
+        "the table replaced inside the namespace wasn't put back, or nobody was told",
+        &format!("replaced: {replaced:?}\nrestored: {restored:?}\n{told}"),
+    )
+}
+
+/// A name given to the host's own network namespace (`ip netns attach`) is no namespace to decide inside: the host's
+/// table stays as it is.
+pub fn a_name_for_the_hosts_namespace_leaves_its_table() -> Result<(), String> {
+    let daemon = Running::start("netns-host", "mode = \"enforce\"\nno_match = \"deny\"\n")?;
+    let table = || run("nft", &["-s", "list", "table", "inet", "snitchhiker"]);
+    let before = table()?;
+    let _ = run("ip", &["netns", "del", "e2e-host"]);
+    run("ip", &["netns", "attach", "e2e-host", "1"])?;
+    thread::sleep(Duration::from_secs(1));
+    let after = table();
+    run("ip", &["netns", "del", "e2e-host"])?;
+    drop(daemon);
+    let after = after?;
+    check(
+        before == after,
+        "the host's table was replaced",
+        &format!("before:\n{before}\nafter:\n{after}"),
+    )
+}
+
+/// A namespace mounted under two names, one of which goes: the daemon goes on deciding inside it. One deleted and made
+/// again under its name at once is another namespace, decided inside too.
+pub fn a_namespace_that_loses_one_of_two_names_stays_decided() -> Result<(), String> {
+    let mut daemon = Running::start("netns-names", "mode = \"enforce\"\nno_match = \"deny\"\n")?;
+    // The queues bound in a namespace: without the daemon's, its table lets everything pass.
+    let queues = |name: &str| {
+        run(
+            "ip",
+            &[
+                "netns",
+                "exec",
+                name,
+                "cat",
+                "/proc/net/netfilter/nfnetlink_queue",
+            ],
+        )
+    };
+    let sh = |script: &str| run("sh", &["-ec", script]);
+    let _ = sh("ip netns del e2e-a; ip netns del e2e-b");
+    sh(
+        "ip netns add e2e-a; touch /run/netns/e2e-b; mount --bind /run/netns/e2e-a /run/netns/e2e-b",
+    )?;
+    thread::sleep(Duration::from_secs(1));
+    let mut kept = Vec::new();
+    // Whichever name the daemon took.
+    for (gone, left) in [("e2e-a", "e2e-b"), ("e2e-b", "e2e-a")] {
+        sh(&format!("ip netns del {gone}"))?;
+        thread::sleep(Duration::from_secs(1));
+        kept.push(queues(left)?);
+        sh(&format!(
+            "touch /run/netns/{gone}; mount --bind /run/netns/{left} /run/netns/{gone}"
+        ))?;
+        thread::sleep(Duration::from_millis(500));
+    }
+    sh("ip netns del e2e-a; ip netns del e2e-b; ip netns add e2e-a")?;
+    for _ in 0..10 {
+        thread::sleep(Duration::from_millis(200));
+        sh("ip netns del e2e-a; ip netns add e2e-a")?;
+    }
+    thread::sleep(Duration::from_secs(1));
+    let again = queues("e2e-a");
+    // One thread for each namespace decided inside.
+    let threads = sh("cat /proc/$(pidof snitchhikerd)/task/*/comm | grep '^netns-[0-9]'")?;
+    sh("ip netns del e2e-a")?;
+    daemon.stop()?;
+    let again = again?;
+    check(
+        kept.iter().all(|queues| !queues.is_empty()),
+        "the namespace was let go with the first of its names",
+        &format!("{kept:?}"),
+    )?;
+    check(
+        !again.is_empty() && threads.lines().count() == 1,
+        "a namespace made again under the same name isn't decided inside, or the first wasn't let go",
+        &format!("queues: {again}\nthreads:\n{threads}"),
+    )
+}
+
+/// The packaged service, which has mounts of its own, started before anything was mounted under `/run/netns`: the
+/// first `ip netns add` mounts that directory too, and the namespace is decided inside all the same.
+pub fn the_packaged_service_sees_the_first_named_namespace() -> Result<(), String> {
+    let _ = run("systemctl", &["stop", "snitchhikerd"]);
+    while run("umount", &["-l", "/run/netns"]).is_ok() {}
+    run("systemctl", &["start", "snitchhikerd"])?;
+    let added = run("ip", &["netns", "add", "e2e-first"]);
+    thread::sleep(Duration::from_secs(1));
+    let tables = run(
+        "ip",
+        &["netns", "exec", "e2e-first", "nft", "list", "tables"],
+    );
+    let deleted = run("ip", &["netns", "del", "e2e-first"]);
+    let log = run(
+        "journalctl",
+        &["-u", "snitchhikerd", "--no-pager", "-n", "10"],
+    );
+    run("systemctl", &["stop", "snitchhikerd"])?;
+    added?;
+    deleted?;
+    check(
+        tables.as_ref().is_ok_and(|t| t.contains("snitchhiker")),
+        "the daemon doesn't decide inside the namespace",
+        &format!("{tables:?}\n{}", log.unwrap_or_default()),
     )
 }
 

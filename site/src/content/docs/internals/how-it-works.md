@@ -35,10 +35,11 @@ A queued packet carries no reliable process: by the time it reaches a queue, the
 
 - the process id and thread id,
 - the process's start time, so a reused pid is never taken for the original,
+- how many programs it has executed, so what it runs later is never taken for the program that connected,
 - the real user and group,
 - the socket's cookie, which counts its bytes.
 
-The daemon looks up a queued packet's flow in that map, then reads the process's facts from `/proc` (its executable, command line, ancestors and namespaces), checked against the recorded start time and cached by it. The executable is the one the kernel resolved (`/proc/<pid>/exe`), not anything the process says about itself: a renamed process, or one that changed its `argv[0]`, is still its executable.
+The daemon looks up a queued packet's flow in that map, then reads the process's facts from `/proc` (its executable, command line, ancestors and namespaces), checked against the recorded start time and count, and cached by them. A process that executes another program before those facts are read is an unknown program: only rules that name none apply to it, or a prompt asks. The executable is the one the kernel resolved (`/proc/<pid>/exe`), not anything the process says about itself: a renamed process, or one that changed its `argv[0]`, is still its executable.
 
 A flow the programs didn't see (another protocol, or one opened before the daemon started) has no owner. It is decided with what is certain, the user that owns the socket, and recorded with an unknown program. Rules that name a program don't match it. Nothing is attributed by timing or likelihood.
 

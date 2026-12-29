@@ -70,6 +70,7 @@ pub fn owner(protocol: u8, local: (IpAddr, u16), remote: (IpAddr, u16)) -> Optio
         uid: socket.uid,
         gid,
         comm: [0; 16],
+        exec_id: None,
     })
 }
 

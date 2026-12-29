@@ -109,6 +109,7 @@ The end-to-end suite runs in disposable VMs on every change and includes an unpr
 | `escape/icmp-ping-socket` | unprivileged ICMP ping sockets |
 | `escape/raw-sockets-need-privileges` | raw sockets (refused by the kernel without `CAP_NET_RAW`) |
 | `escape/spoofed-process-name` | passing for an allowed program by `argv[0]` and process name |
+| `escape/becoming-an-allowed-program` | connecting, then executing an allowed program at once, so that it is taken for the one that connected |
 | `escape/non-dumpable-process-is-not-root` | passing for root by being non-dumpable |
 | `escape/allowed-path-in-a-private-mount-namespace` | mounting another program over an allowed path |
 | `escape/sandboxed-service-is-the-host` | (the other way) a service in a mount namespace root made gets the host's rules |

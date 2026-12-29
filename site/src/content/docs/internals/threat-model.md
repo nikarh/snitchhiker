@@ -45,7 +45,7 @@ Each row says what an attacker wants, what stops it, and the test that shows it 
 | --- | --- | --- |
 | A connection no rule allows | Queued at the output hook, decided before it leaves; `fail = "closed"` keeps the table while the daemon is stopped or restarting (not when it can't start or keeps crashing) | `queue/*`, `escape/udp-sendto`, `escape/tcp-fast-open`, `escape/ipv6-and-mapped-ipv4` |
 | ICMP, raw and packet sockets | Ping sockets queued like any flow; raw sockets need privileges | `escape/icmp-ping-socket`, `escape/raw-sockets-need-privileges` |
-| Passing for an allowed program | The program is the executable the kernel resolved, checked against the process's start time | `escape/spoofed-process-name`, `escape/non-dumpable-process-is-not-root` |
+| Passing for an allowed program | The program is the executable the kernel resolved, checked against the process's start time and the programs it has executed since | `escape/spoofed-process-name`, `escape/becoming-an-allowed-program`, `escape/non-dumpable-process-is-not-root` |
 | An allowed path over another file | Mount namespaces made without privileges are a container's context, where host rules don't apply | `escape/allowed-path-in-a-private-mount-namespace` |
 | Through a container, VM or namespace | Forwarded flows from their bridges and namespaces are decided with their identity | `containers/*` |
 | A forged host name | Names only from answers to queries the process or the resolver was seen sending | `names/*` |

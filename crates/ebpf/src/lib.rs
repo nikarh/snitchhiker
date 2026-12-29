@@ -71,7 +71,9 @@ const EXIT_HOOKS: &[(&str, &str)] = &[
 const AF_INET: u8 = 2;
 const AF_INET6: u8 = 10;
 const KEY_LEN: usize = 28;
-const OWNER_LEN: usize = 64;
+const OWNER_LEN: usize = 72;
+/// The program that sees processes execute others, and its function.
+const EXEC_HOOK: (&str, &str) = ("on_exec", "begin_new_exec");
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -158,6 +160,9 @@ pub struct FlowOwner {
     pub gid: u32,
     /// The thread's name, NUL-padded.
     pub comm: [u8; 16],
+    /// How many programs the process had executed when the flow opened, as the kernel counts them; with `pid` and
+    /// `start_boottime`, it identifies the program. `None` when the programs didn't record the flow.
+    pub exec_id: Option<u64>,
 }
 
 impl FlowOwner {
@@ -188,6 +193,7 @@ impl FlowOwner {
             uid: u32_at(40),
             gid: u32_at(44),
             comm,
+            exec_id: Some(u64_at(64)),
         }
     }
 
@@ -203,10 +209,30 @@ impl FlowOwner {
     }
 }
 
+/// Loads the program of a kernel function's entry, and attaches it.
+fn attach_entry(
+    ebpf: &mut Ebpf,
+    btf: &Btf,
+    (program, function): (&'static str, &'static str),
+) -> Result<(), Error> {
+    let hook: &mut FEntry = ebpf
+        .program_mut(program)
+        .ok_or(Error::Missing(program))?
+        .try_into()
+        .map_err(|source| Error::Program { program, source })?;
+    hook.load(function, btf)
+        .map_err(|source| Error::Program { program, source })?;
+    hook.attach()
+        .map_err(|source| Error::Program { program, source })?;
+    Ok(())
+}
+
 /// The attribution programs, loaded and attached for as long as this lives.
 pub struct Attribution {
     flows: HashMap<MapData, [u8; KEY_LEN], [u8; OWNER_LEN]>,
     bytes: HashMap<MapData, [u8; 8], [u8; 16]>,
+    programs: HashMap<MapData, [u8; 4], [u8; 16]>,
+    exec_error: Option<Error>,
     _ebpf: Ebpf,
 }
 
@@ -215,16 +241,10 @@ impl Attribution {
     pub fn load() -> Result<Self, Error> {
         let mut ebpf = Ebpf::load(ATTRIBUTION)?;
         let btf = Btf::from_sys_fs()?;
-        for &(program, function) in ENTRY_HOOKS {
-            let hook: &mut FEntry = ebpf
-                .program_mut(program)
-                .ok_or(Error::Missing(program))?
-                .try_into()
-                .map_err(|source| Error::Program { program, source })?;
-            hook.load(function, &btf)
-                .map_err(|source| Error::Program { program, source })?;
-            hook.attach()
-                .map_err(|source| Error::Program { program, source })?;
+        // Before the others: a flow is recorded only once the programs its process executes are.
+        let exec_error = attach_entry(&mut ebpf, &btf, EXEC_HOOK).err();
+        for &hook in ENTRY_HOOKS {
+            attach_entry(&mut ebpf, &btf, hook)?;
         }
         for &(program, function) in EXIT_HOOKS {
             let hook: &mut FExit = ebpf
@@ -247,11 +267,49 @@ impl Attribution {
             map: "bytes",
             source,
         })?;
+        let map = ebpf
+            .take_map("programs")
+            .ok_or(Error::Missing("programs"))?;
+        let programs = HashMap::try_from(map).map_err(|source| Error::Map {
+            map: "programs",
+            source,
+        })?;
         Ok(Self {
             flows,
             bytes,
+            programs,
+            exec_error,
             _ebpf: ebpf,
         })
+    }
+
+    /// Why the programs that processes execute aren't seen, when they aren't: [`Attribution::same_program`] then
+    /// always holds.
+    #[must_use]
+    pub const fn exec_error(&self) -> Option<&Error> {
+        self.exec_error.as_ref()
+    }
+
+    /// Whether the process that opened a flow still ran the same program a moment ago: what was read about it in
+    /// `/proc` before this call is then about the program that opened the flow.
+    #[must_use]
+    pub fn same_program(&self, owner: &FlowOwner) -> bool {
+        let Some(exec_id) = owner.exec_id else {
+            return true;
+        };
+        // Not there: it has executed nothing since the programs were loaded.
+        self.programs
+            .get(&owner.pid.to_ne_bytes(), 0)
+            .map_or(true, |program| {
+                let half = |at: usize| {
+                    program
+                        .get(at..)
+                        .and_then(|b| b.first_chunk())
+                        .map_or(0, |b| u64::from_ne_bytes(*b))
+                };
+                // Another start time is an earlier process that had the pid.
+                half(0) != owner.start_boottime || half(8) == exec_id
+            })
     }
 
     /// Every counted socket: (cookie, bytes sent, bytes read). Walks the live sockets in the map.
@@ -450,10 +508,12 @@ mod tests {
         bytes[32..36].copy_from_slice(&42_u32.to_ne_bytes());
         bytes[40..44].copy_from_slice(&1001_u32.to_ne_bytes());
         bytes[48..52].copy_from_slice(b"curl");
+        bytes[64..72].copy_from_slice(&3_u64.to_ne_bytes());
         let owner = FlowOwner::decode(&bytes);
         assert_eq!(owner.cookie, 99);
         assert_eq!(owner.start_boottime, 7);
         assert_eq!(owner.pid, 42);
+        assert_eq!(owner.exec_id, Some(3));
         assert_eq!(owner.uid, 1001);
         assert_eq!(owner.comm(), b"curl");
     }
