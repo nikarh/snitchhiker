@@ -253,6 +253,10 @@ const SCENARIOS: &[Scenario] = &[
         daemon::managed_rules_apply_and_are_locked,
     ),
     ("daemon/bytes-are-counted", daemon::bytes_are_counted),
+    (
+        "daemon/bytes-of-short-connections-are-counted",
+        daemon::bytes_of_short_connections_are_counted,
+    ),
     ("daemon/learn-then-enforce", daemon::learn_then_enforce),
     (
         "daemon/changes-are-recorded-and-undone",

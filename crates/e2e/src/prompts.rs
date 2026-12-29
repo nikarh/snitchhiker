@@ -73,14 +73,42 @@ pub(crate) fn next_prompt(client: &mut Client, port: u16) -> Result<v1::Prompt, 
     }
 }
 
-fn next_resolution(client: &mut Client) -> Result<v1::PromptResolved, String> {
+/// The next resolution of one of `prompts`, by id (those of prompts about other traffic are skipped).
+fn next_resolution(client: &mut Client, prompts: &[u64]) -> Result<v1::PromptResolved, String> {
     loop {
         let notice = client
             .notice()
             .map_err(|e| format!("waiting for a resolution: {e}"))?;
-        if let Some(v1::notice::Body::PromptResolved(resolved)) = notice.body {
+        if let Some(v1::notice::Body::PromptResolved(resolved)) = notice.body
+            && prompts.contains(&resolved.id)
+        {
             return Ok(resolved);
         }
+    }
+}
+
+/// The prompts waiting about connections to `port`, once they hold `connections` between them, or after 20 seconds as
+/// they are then. A held connection counts once: the kernel doesn't send its SYN again while the first is held.
+fn waiting_prompts(
+    client: &mut Client,
+    port: u16,
+    connections: u32,
+) -> Result<Vec<v1::Prompt>, String> {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let listed = client
+            .call(v1::request::Method::ListPrompts(v1::ListPrompts {}))
+            .map_err(|e| e.to_string())?;
+        let v1::response::Result::Prompts(listed) = listed else {
+            return Err("not a prompt list".to_owned());
+        };
+        // The system's own traffic may be waiting too.
+        let mut mine = listed.prompts;
+        mine.retain(|p| p.port == u32::from(port));
+        if mine.iter().map(|p| p.waiting).sum::<u32>() >= connections || Instant::now() > deadline {
+            return Ok(mine);
+        }
+        thread::sleep(Duration::from_millis(50));
     }
 }
 
@@ -103,7 +131,7 @@ pub fn an_answer_decides_and_leaves_a_rule() -> Result<(), String> {
         }))
         .map_err(|e| format!("answering: {e}"))?;
     let first = output(connecting)?;
-    let resolution = next_resolution(&mut client)?;
+    let resolution = next_resolution(&mut client, &[prompt.id])?;
     // The rule decides the next connection, without a prompt.
     let second = output(mallory_connect(port, 3)?)?;
     let rules = daemon.cli(&["rules"])?;
@@ -160,7 +188,7 @@ pub fn unanswered_prompts_time_out() -> Result<(), String> {
     let start = Instant::now();
     let connecting = mallory_connect(port, 6)?;
     let prompt = next_prompt(&mut client, port)?;
-    let resolution = next_resolution(&mut client)?;
+    let resolution = next_resolution(&mut client, &[prompt.id])?;
     let waited = start.elapsed();
     let result = output(connecting)?;
     daemon.stop()?;
@@ -186,13 +214,11 @@ pub fn the_same_connections_share_a_prompt() -> Result<(), String> {
     let (_listener, port) = listener()?;
     let mut daemon = Running::start("prompt-coalesce", ASK)?;
     let mut client = listening()?;
-    let first = mallory_connect(port, 10)?;
-    let second = mallory_connect(port, 10)?;
+    let first = mallory_connect(port, 30)?;
+    let second = mallory_connect(port, 30)?;
     let prompt = next_prompt(&mut client, port)?;
-    thread::sleep(Duration::from_millis(500));
-    let listed = client
-        .call(v1::request::Method::ListPrompts(v1::ListPrompts {}))
-        .map_err(|e| e.to_string())?;
+    // Answered only once both wait: "once" doesn't decide a connection that comes after it.
+    let mine = waiting_prompts(&mut client, port, 2)?;
     client
         .call(v1::request::Method::AnswerPrompt(v1::AnswerPrompt {
             id: prompt.id,
@@ -206,16 +232,7 @@ pub fn the_same_connections_share_a_prompt() -> Result<(), String> {
     let (first, second) = (output(first)?, output(second)?);
     let rules = daemon.cli(&["rules"])?;
     daemon.stop()?;
-    let v1::response::Result::Prompts(listed) = listed else {
-        return Err("not a prompt list".to_owned());
-    };
-    let found = format!("{listed:?}\n{first}{second}{rules}");
-    // The system's own traffic may be waiting too: the prompts looked at are those to this port.
-    let mine: Vec<_> = listed
-        .prompts
-        .iter()
-        .filter(|p| p.port == u32::from(port))
-        .collect();
+    let found = format!("{mine:?}\n{first}{second}{rules}");
     check(
         mine.len() == 1,
         "the connections got separate prompts",
@@ -348,17 +365,13 @@ pub fn a_rule_settles_the_prompts_it_decides() -> Result<(), String> {
             folder: None,
         }))
         .map_err(|e| format!("answering: {e}"))?;
-    // Prompts about the system's own traffic may be resolved meanwhile: the ones looked at are these two.
     let mut resolutions = Vec::new();
     while !resolutions
         .iter()
         .any(|r: &v1::PromptResolved| r.id == other.id)
         || !resolutions.iter().any(|r| r.id == prompt.id)
     {
-        let resolved = next_resolution(&mut client)?;
-        if resolved.id == prompt.id || resolved.id == other.id {
-            resolutions.push(resolved);
-        }
+        resolutions.push(next_resolution(&mut client, &[prompt.id, other.id])?);
     }
     let (first, second) = (output(first)?, output(second)?);
     daemon.stop()?;

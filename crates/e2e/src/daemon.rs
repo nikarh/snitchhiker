@@ -12,6 +12,9 @@ use crate::util::{check, run};
 const DIR: &str = "/tmp/snitchhiker-daemon-test";
 const PIDFILE: &str = "/run/snitchhiker/snitchhikerd.pid";
 
+/// How long the daemon and the remote service may take to start: long, for a machine busy with something else.
+const START: Duration = Duration::from_secs(30);
+
 /// A daemon started with its own configuration and database; stopped (and its table removed) when dropped.
 ///
 /// Settings after a `[remote]` line are the node's remote access (`remote.toml`): the daemon is started with
@@ -133,7 +136,7 @@ impl Running {
             bridge: None,
             remote: remote.map(str::to_owned),
         };
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + START;
         while !Path::new(PIDFILE).exists() {
             if Instant::now() > deadline {
                 return Err(format!(
@@ -179,7 +182,7 @@ impl Running {
             .spawn()
             .map_err(|e| format!("starting snitchhiker-remote: {e}"))?;
         self.bridge = Some(child);
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let deadline = Instant::now() + START;
         loop {
             let text = std::fs::read_to_string(&log).unwrap_or_default();
             if text.contains("remote endpoint started") {
@@ -288,7 +291,7 @@ impl Running {
             .spawn()
             .map_err(|e| format!("starting snitchhikerd: {e}"))?;
         self.child = Some(child);
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + START;
         while !Path::new(PIDFILE).exists() {
             if Instant::now() > deadline {
                 return Err("the daemon didn't start again".to_owned());
@@ -915,32 +918,87 @@ pub fn bytes_are_counted() -> Result<(), String> {
         .output()
         .map_err(|e| e.to_string())?;
     let _ = server.join();
-    // Counts reach the history every few seconds.
-    thread::sleep(Duration::from_secs(7));
-    let events = daemon.cli(&["events", "--limit", "10"])?;
-    daemon.stop()?;
     let client = String::from_utf8_lossy(&output.stdout).into_owned();
     check(
         client.contains("read 50000"),
         "the exchange didn't complete",
         &client,
     )?;
-    let line = events
-        .lines()
-        .find(|l| l.contains(&format!(":{port} ")))
-        .ok_or_else(|| format!("the connection isn't in the history:\n{events}"))?;
-    let number_after = |word: &str| -> u64 {
+    let counted = wait_for_bytes(&daemon, port, 1, (100_000, 50_000));
+    daemon.stop()?;
+    counted
+}
+
+/// Waits until the history has `connections` connections to `port`, each with at least `bytes` (sent, read). Counts
+/// reach it every few seconds.
+fn wait_for_bytes(
+    daemon: &Running,
+    port: u16,
+    connections: usize,
+    bytes: (u64, u64),
+) -> Result<(), String> {
+    let number_after = |line: &str, word: &str| -> u64 {
         line.split_whitespace()
             .skip_while(|w| *w != word)
             .nth(1)
             .and_then(|n| n.parse().ok())
             .unwrap_or(0)
     };
+    // Other programs of the VM connect meanwhile too.
+    let limit = (connections + 100).to_string();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let events = daemon.cli(&["events", "--limit", &limit])?;
+        let (counted, not): (Vec<&str>, Vec<&str>) = events
+            .lines()
+            .filter(|l| l.contains(&format!(":{port} ")))
+            .partition(|l| number_after(l, "out") >= bytes.0 && number_after(l, "in") >= bytes.1);
+        if counted.len() == connections && not.is_empty() {
+            return Ok(());
+        }
+        if Instant::now() > deadline {
+            return Err(format!(
+                "of {connections} connections, {} have their bytes in the history and {} don't:\n{}",
+                counted.len(),
+                not.len(),
+                not.join("\n")
+            ));
+        }
+        thread::sleep(Duration::from_millis(250));
+    }
+}
+
+/// Connections that end right after they opened, one after another for longer than the interval counts are written at:
+/// some have ended before their event is written, which waits a moment for a name.
+pub fn bytes_of_short_connections_are_counted() -> Result<(), String> {
+    use std::io::{Read as _, Write as _};
+    const CONNECTIONS: usize = 150;
+
+    let (listener, port) = listener()?;
+    thread::spawn(move || {
+        while let Ok((mut stream, _)) = listener.accept() {
+            let mut buffer = [0_u8; 1000];
+            if stream.read_exact(&mut buffer).is_ok() {
+                let _ = stream.write_all(&[7_u8; 500]);
+            }
+        }
+    });
+    let mut daemon = Running::start("short", "mode = \"enforce\"\nno_match = \"allow\"\n")?;
+    let script = format!(
+        "import socket, time\nfor _ in range({CONNECTIONS}):\n    s = socket.create_connection(('127.0.0.1', {port}), timeout=5)\n    s.sendall(b'x' * 1000)\n    n = 0\n    while n < 500:\n        d = s.recv(500)\n        if not d:\n            raise SystemExit('closed early')\n        n += len(d)\n    s.close()\n    time.sleep(0.04)\nprint('done')"
+    );
+    let output = Command::new("runuser")
+        .args(["-u", "mallory", "--", "python3", "-c", &script])
+        .output()
+        .map_err(|e| e.to_string())?;
     check(
-        number_after("out") >= 100_000 && number_after("in") >= 50_000,
-        "the connection's bytes weren't counted",
-        line,
-    )
+        String::from_utf8_lossy(&output.stdout).contains("done"),
+        "the connections didn't complete",
+        &String::from_utf8_lossy(&output.stderr),
+    )?;
+    let counted = wait_for_bytes(&daemon, port, CONNECTIONS, (1000, 500));
+    daemon.stop()?;
+    counted
 }
 
 /// Monitor a while, learn rules from what was seen, import them, enforce: what was seen still works, the rest doesn't.
@@ -1353,6 +1411,17 @@ impl Neighbour {
             .map_err(|e| e.to_string())?;
         Ok(String::from_utf8_lossy(&output.stdout).contains("connected"))
     }
+
+    /// Whether the neighbour can connect to 10.213.0.1:`port`, tried for up to 30 seconds: for when it should.
+    fn gets_through(port: u16) -> Result<bool, String> {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let connected = Self::connects(port)?;
+            if connected || Instant::now() > deadline {
+                return Ok(connected);
+            }
+        }
+    }
 }
 
 impl Drop for Neighbour {
@@ -1379,29 +1448,34 @@ pub fn system_firewall_filters_inbound() -> Result<(), String> {
         std::fs::write(&path, text).map_err(|e| e.to_string())?;
         Ok(path)
     };
-    let before = Neighbour::connects(port)?;
+    let before = Neighbour::gets_through(port)?;
     daemon.cli(&["system", "import", &write("closed", &closed)?])?;
     let dropped = Neighbour::connects(port)?;
     let shown = daemon.cli(&["system"])?;
     daemon.cli(&["system", "import", &write("open", &open)?])?;
-    let allowed = Neighbour::connects(port)?;
-    // On trial and never confirmed: back to `open` after 10 s.
+    let allowed = Neighbour::gets_through(port)?;
+    // On trial and never confirmed: back to `open` after 15 s.
     let trial = daemon.cli(&[
         "system",
         "import",
         "--trial",
-        "10",
+        "15",
         &write("closed", &closed)?,
     ])?;
     let during = Neighbour::connects(port)?;
-    thread::sleep(Duration::from_secs(12));
-    let reverted = Neighbour::connects(port)?;
-    let history = daemon.cli(&["history", "--limit", "3"])?;
+    // Recorded once it is done.
+    let deadline = Instant::now() + Duration::from_secs(45);
+    let mut history = daemon.cli(&["history", "--limit", "3"])?;
+    while !history.contains("not confirmed") && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(250));
+        history = daemon.cli(&["history", "--limit", "3"])?;
+    }
+    let reverted = Neighbour::gets_through(port)?;
     let refused = daemon
         .cli(&["system", "import", &write("bad", "enabled = true\ninput = \"drop\"\nforward = \"accept\"\n[[rules]]\nenabled = true\nchain = \"input\"\ndestination_ports = [1, 2]\ntarget = \"accept\"\n")?])
         .is_err();
     daemon.cli(&["system", "off"])?;
-    let off = Neighbour::connects(port)?;
+    let off = Neighbour::gets_through(port)?;
     let table_gone = !run("nft", &["list", "tables"])?.contains("snitchhiker_system");
     daemon.stop()?;
     drop(listener);

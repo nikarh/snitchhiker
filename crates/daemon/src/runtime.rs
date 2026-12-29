@@ -2598,6 +2598,37 @@ fn prune(shared: &Shared, store: &mut Store) {
     }
 }
 
+/// The sockets' bytes as last given to the history, so that only what changed since is written.
+#[derive(Default)]
+struct ByteCounts {
+    given: HashMap<u64, (u64, u64)>,
+    changed: Vec<(u64, u64, u64)>,
+}
+
+impl ByteCounts {
+    /// Notes events just written. Bytes given before their event was in the history went nowhere, and those of a
+    /// connection that ended meanwhile don't change any more: they are given again.
+    fn recorded(&mut self, events: &[Event]) {
+        for cookie in events.iter().filter_map(|e| e.cookie) {
+            self.given.remove(&cookie);
+        }
+    }
+
+    /// The counts of `sockets` (cookie, sent, read) to give to the history now.
+    fn changed(&mut self, sockets: impl Iterator<Item = (u64, u64, u64)>) -> &[(u64, u64, u64)] {
+        self.changed.clear();
+        let mut live = HashMap::with_capacity(self.given.len());
+        for (cookie, sent, read) in sockets {
+            if self.given.get(&cookie) != Some(&(sent, read)) {
+                self.changed.push((cookie, sent, read));
+            }
+            live.insert(cookie, (sent, read));
+        }
+        self.given = live;
+        &self.changed
+    }
+}
+
 fn write_loop(shared: &Shared, store: &crate::locked::Locked, events: &Receiver<Event>) {
     let mut batch = Vec::with_capacity(BATCH);
     let mut engine = crate::alerts::Engine::default();
@@ -2610,8 +2641,7 @@ fn write_loop(shared: &Shared, store: &crate::locked::Locked, events: &Receiver<
     let mut recorded = Vec::with_capacity(BATCH);
     let mut last_prune = Instant::now();
     let mut last_bytes = Instant::now();
-    let mut counted: HashMap<u64, (u64, u64)> = HashMap::new();
-    let mut changed: Vec<(u64, u64, u64)> = Vec::new();
+    let mut bytes = ByteCounts::default();
     // Events without a name yet, waiting out NAME_GRACE.
     let mut late: Vec<Event> = Vec::new();
     loop {
@@ -2654,6 +2684,7 @@ fn write_loop(shared: &Shared, store: &crate::locked::Locked, events: &Receiver<
                 &mut recorded,
             )
         {
+            bytes.recorded(&batch);
             alert_net_admin(shared, &store);
         }
         // After the queue's: the spill's are newer than those that fit.
@@ -2679,17 +2710,9 @@ fn write_loop(shared: &Shared, store: &crate::locked::Locked, events: &Receiver<
         }
         if last_bytes.elapsed() >= BYTES_EVERY {
             last_bytes = Instant::now();
-            changed.clear();
-            let mut live: HashMap<u64, (u64, u64)> = HashMap::with_capacity(counted.len());
-            for (cookie, sent, read) in shared.attribution.socket_bytes() {
-                if counted.get(&cookie) != Some(&(sent, read)) {
-                    changed.push((cookie, sent, read));
-                }
-                live.insert(cookie, (sent, read));
-            }
-            counted = live;
+            let changed = bytes.changed(shared.attribution.socket_bytes());
             if !changed.is_empty()
-                && let Err(error) = store.record_bytes(&changed)
+                && let Err(error) = store.record_bytes(changed)
             {
                 error!(%error, "recording byte counts");
             }
@@ -2725,6 +2748,34 @@ mod tests {
             container: None,
             interface: None,
         }
+    }
+
+    #[test]
+    fn bytes_counted_before_their_event_is_written_are_given_again() {
+        let mut store = Store::in_memory().unwrap();
+        let mut bytes = ByteCounts::default();
+        let mut short = event(900, "198.51.100.1", None);
+        short.cookie = Some(7);
+        // The connection has ended while its event waits for a name: its counts are the last there will be.
+        let ended = [(7, 1000, 500)];
+        store
+            .record_bytes(bytes.changed(ended.into_iter()))
+            .unwrap();
+        store
+            .record(std::slice::from_ref(&short), &mut Vec::new())
+            .unwrap();
+        bytes.recorded(&[short]);
+        store
+            .record_bytes(bytes.changed(ended.into_iter()))
+            .unwrap();
+        let page = store.events(i64::MAX, 10).unwrap();
+        assert_eq!((page[0].bytes_out, page[0].bytes_in), (1000, 500));
+        // Once given, they are written again only when they change.
+        assert_eq!(bytes.changed(ended.into_iter()), []);
+        assert_eq!(
+            bytes.changed([(7, 1001, 500)].into_iter()),
+            [(7, 1001, 500)]
+        );
     }
 
     #[test]
