@@ -468,6 +468,10 @@ const SCENARIOS: &[Scenario] = &[
         containers::docker_on_its_nftables_backend_is_decided_too,
     ),
     (
+        "containers/a-burst-of-nftables-changes-doesnt-end-deciding-in-a-namespace",
+        containers::a_burst_of_nftables_changes_doesnt_end_deciding_in_a_namespace,
+    ),
+    (
         "containers/the-packaged-service-decides-inside-hundreds-of-namespaces",
         containers::the_packaged_service_decides_inside_hundreds_of_namespaces,
     ),

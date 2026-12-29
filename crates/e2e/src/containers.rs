@@ -1094,6 +1094,77 @@ pub fn the_packaged_service_sees_the_first_named_namespace() -> Result<(), Strin
     )
 }
 
+/// So many nftables changes in a namespace that their announcements overflow the daemon's socket: it stays in the
+/// namespace, takes none of them for its table's removal, and still puts the table back when it is removed.
+pub fn a_burst_of_nftables_changes_doesnt_end_deciding_in_a_namespace() -> Result<(), String> {
+    use std::fmt::Write as _;
+    const RULES: &str = "/tmp/snitchhiker-daemon-test/burst.nft";
+    let daemon = Running::start("netns-burst", "mode = \"enforce\"\nno_match = \"deny\"\n")?;
+    let _ = run("ip", &["netns", "del", "e2e-burst"]);
+    run("ip", &["netns", "add", "e2e-burst"])?;
+    thread::sleep(Duration::from_secs(1));
+    let nft = |args: &[&str]| {
+        let mut all = vec!["netns", "exec", "e2e-burst", "nft"];
+        all.extend(args);
+        run("ip", &all)
+    };
+    let removals = |alerts: &str| {
+        alerts
+            .matches("Something in a container removed the daemon's nftables table there")
+            .count()
+    };
+    let mut rules = "table inet burst {\n chain c {\n".to_owned();
+    for port in 1..=20_000 {
+        let _ = writeln!(rules, "  tcp dport {port} accept");
+    }
+    rules.push_str(" }\n}\n");
+    std::fs::write(RULES, rules).map_err(|e| e.to_string())?;
+    // Paused, the daemon reads nothing: the announcements are sure to overflow.
+    let pid = daemon.pid()?.to_string();
+    let burst_and = |then: &dyn Fn() -> Result<String, String>| {
+        run("kill", &["-STOP", &pid])?;
+        let done = nft(&["-f", RULES]).and_then(|_| then());
+        run("kill", &["-CONT", &pid])?;
+        thread::sleep(Duration::from_secs(1));
+        done
+    };
+    let delete = || nft(&["delete", "table", "inet", "snitchhiker"]);
+    let state = || -> Result<(bool, usize), String> {
+        let there = nft(&["list", "table", "inet", "snitchhiker"]).is_ok();
+        Ok((there, removals(&daemon.cli(&["alerts"])?)))
+    };
+    burst_and(&|| Ok(String::new()))?;
+    let after_burst = state()?;
+    // A removal whose own announcement is lost.
+    burst_and(&delete)?;
+    let after_lost = state()?;
+    delete()?;
+    thread::sleep(Duration::from_secs(1));
+    let after_removal = state()?;
+    let _ = run("ip", &["netns", "del", "e2e-burst"]);
+    let log = std::fs::read_to_string("/tmp/snitchhiker-daemon-test/netns-burst/daemon.log")
+        .unwrap_or_default();
+    let found = format!(
+        "(table there, alerts) after the burst: {after_burst:?}, after a removal in a burst: {after_lost:?}, after \
+         another: {after_removal:?}\n{log}"
+    );
+    check(
+        after_burst == (true, 0),
+        "changes to other tables were taken for the removal of the daemon's",
+        &found,
+    )?;
+    check(
+        after_lost == (true, 1),
+        "a table removed during a burst of changes wasn't put back with one alert",
+        &found,
+    )?;
+    check(
+        after_removal == (true, 2),
+        "after a burst of changes, a removed table wasn't put back with one alert",
+        &found,
+    )
+}
+
 /// More namespaces than the daemon could hold descriptors for under the usual limit of 1024: the packaged service decides
 /// inside every one of them.
 pub fn the_packaged_service_decides_inside_hundreds_of_namespaces() -> Result<(), String> {
