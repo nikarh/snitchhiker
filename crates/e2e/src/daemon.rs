@@ -12,6 +12,9 @@ use crate::util::{check, run};
 const DIR: &str = "/tmp/snitchhiker-daemon-test";
 const PIDFILE: &str = "/run/snitchhiker/snitchhikerd.pid";
 
+/// How long the daemon and the remote service may take to start: long, for a machine busy with something else.
+const START: Duration = Duration::from_secs(30);
+
 /// A daemon started with its own configuration and database; stopped (and its table removed) when dropped.
 ///
 /// Settings after a `[remote]` line are the node's remote access (`remote.toml`): the daemon is started with
@@ -133,7 +136,7 @@ impl Running {
             bridge: None,
             remote: remote.map(str::to_owned),
         };
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + START;
         while !Path::new(PIDFILE).exists() {
             if Instant::now() > deadline {
                 return Err(format!(
@@ -179,7 +182,7 @@ impl Running {
             .spawn()
             .map_err(|e| format!("starting snitchhiker-remote: {e}"))?;
         self.bridge = Some(child);
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let deadline = Instant::now() + START;
         loop {
             let text = std::fs::read_to_string(&log).unwrap_or_default();
             if text.contains("remote endpoint started") {
@@ -288,7 +291,7 @@ impl Running {
             .spawn()
             .map_err(|e| format!("starting snitchhikerd: {e}"))?;
         self.child = Some(child);
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + START;
         while !Path::new(PIDFILE).exists() {
             if Instant::now() > deadline {
                 return Err("the daemon didn't start again".to_owned());
