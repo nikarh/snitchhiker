@@ -975,6 +975,48 @@ pub fn a_rootless_containers_lost_queue_leaves_it_to_the_host() -> Result<(), St
     )
 }
 
+/// A rootless container ends while its queue can't be set up again, and while the daemon can't look which named
+/// namespaces there are either: the daemon leaves the container's namespace all the same, which would live on with it.
+pub fn a_container_that_ends_without_its_queue_is_let_go() -> Result<(), String> {
+    podman()?;
+    let daemon = Running::start(
+        "containers-ended",
+        "mode = \"enforce\"\nno_match = \"deny\"\n",
+    )?;
+    podman_rules(&daemon)?;
+    let _ = rootless(&["rm", "-f", "e2e-rootless"]);
+    rootless(&["run", "-d", "--name", "e2e-rootless", IMAGE, "sleep", "120"])?;
+    let connect = format!("'{WGET} http://203.0.113.91:8094/'");
+    let _ = rootless(&["exec", "e2e-rootless", "sh", "-c", &connect]);
+    let pid = rootless(&["inspect", "-f", "'{{.State.Pid}}'", "e2e-rootless"])?;
+    let inside = |command: &[&str]| run("nsenter", &[&["-t", pid.trim(), "-n"], command].concat());
+    let bound =
+        || inside(&["cat", "/proc/net/netfilter/nfnetlink_queue"]).is_ok_and(|q| !q.is_empty());
+    let first = eventually(Duration::from_secs(10), bound);
+    let limits = lose_queue(&daemon, |path| inside(&["nft", "-f", path]))?;
+    let lost = eventually(Duration::from_secs(20), || !bound());
+    let threads = format!(
+        "cat /proc/{}/task/*/comm | grep -q '^netns-[0-9]'",
+        daemon.pid()?
+    );
+    let inside_until = run("sh", &["-c", &threads]).is_ok();
+    let removed = rootless(&["rm", "-f", "-t", "0", "e2e-rootless"]);
+    let let_go = eventually(Duration::from_secs(20), || {
+        run("sh", &["-c", &threads]).is_err()
+    });
+    daemon.limit_files(&limits)?;
+    check(
+        first && lost && inside_until && removed.is_ok(),
+        "the container's queue wasn't set up and lost, or the container didn't end",
+        &format!("set up {first}, lost {lost}, tried again {inside_until}, removed {removed:?}"),
+    )?;
+    check(
+        let_go,
+        "the daemon stays in the namespace of a container that ended",
+        "its thread is still there",
+    )
+}
+
 /// A prompt about a connection of a namespace that is gone, answered once another namespace is decided inside: the
 /// answer lets nothing through there, though each queue numbers its packets from 1.
 pub fn an_answer_decides_nothing_in_another_namespace() -> Result<(), String> {

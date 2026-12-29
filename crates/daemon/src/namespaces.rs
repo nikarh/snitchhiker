@@ -19,7 +19,7 @@ use std::os::fd::{AsFd as _, OwnedFd};
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Sender, channel};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -72,6 +72,8 @@ struct Entry {
 pub struct Namespaces {
     managed: Mutex<HashMap<u64, Entry>>,
     requests: Mutex<Option<Sender<(Source, u64)>>>,
+    /// Has the watch of named ones look again (an eventfd: asking takes no file descriptor, which may be what is short).
+    look: OnceLock<OwnedFd>,
 }
 
 impl Namespaces {
@@ -138,6 +140,11 @@ impl Namespaces {
             .requests
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Some(sender);
+        let look = rustix::event::eventfd(
+            0,
+            rustix::event::EventfdFlags::CLOEXEC | rustix::event::EventfdFlags::NONBLOCK,
+        )?;
+        let _ = daemon.shared.namespaces.look.set(look);
         {
             let daemon = Arc::clone(daemon);
             thread::Builder::new()
@@ -151,8 +158,9 @@ impl Namespaces {
                                 let namespaces = &for_thread.shared.namespaces;
                                 namespaces.forget(inode);
                                 match ended {
-                                    // It may have got a name since, passed over as it was still managed.
-                                    Ok(()) => namespaces.sync_named(),
+                                    // It may have got a name since, passed over as it was still managed. Not looked
+                                    // for here: this thread keeps the namespace alive.
+                                    Ok(()) => namespaces.look_again(),
                                     Err(error) => {
                                         warn!(%error, inode, "deciding inside a namespace");
                                     }
@@ -164,7 +172,7 @@ impl Namespaces {
                             daemon.shared.namespaces.forget(inode);
                             // A container's is asked for again with its next connection, which the host decides.
                             thread::sleep(RETRY);
-                            daemon.shared.namespaces.sync_named();
+                            daemon.shared.namespaces.look_again();
                         }
                     }
                 })?;
@@ -184,21 +192,17 @@ impl Namespaces {
         self.lock().remove(&inode);
     }
 
-    /// Manages the named namespaces mounted now, and lets go of those unmounted. Tries again until it can tell which
-    /// are: nothing else would, before the next mount.
-    fn sync_named(&self) {
-        let mut failed = false;
-        while let Err(error) = self.try_sync_named() {
-            if !failed {
-                warn!(%error, "looking for named network namespaces; trying again");
-            }
-            failed = true;
-            thread::sleep(RETRY);
+    /// Has the watch look which named namespaces there are.
+    fn look_again(&self) {
+        if let Some(look) = self.look.get() {
+            // Fails only when it is asked for already, more often than anyone counts.
+            let _ = rustix::io::write(look, &1_u64.to_ne_bytes());
         }
     }
 
-    /// Fails without letting go of any if it can't tell which are mounted.
-    fn try_sync_named(&self) -> std::io::Result<()> {
+    /// Manages the named namespaces mounted now, and lets go of those unmounted. Fails without letting go of any if it
+    /// can't tell which are mounted.
+    fn sync_named(&self) -> std::io::Result<()> {
         let mounted = named_namespaces()?;
         let mut managed = self.lock();
         // Unmounted: dropping the pipe's end ends the namespace's thread, which forgets it. By inode: a name may have
@@ -268,9 +272,11 @@ fn named_namespaces() -> std::io::Result<Vec<(String, PathBuf, u64)>> {
     let mut found = Vec::new();
     for entry in entries {
         let entry = entry?;
-        // Deleted since, or something else that doesn't lead anywhere: no reason to miss the others.
-        let Ok(meta) = std::fs::metadata(entry.path()) else {
-            continue;
+        let meta = match std::fs::metadata(entry.path()) {
+            Ok(meta) => meta,
+            Err(error) if is_shortage(&error) => return Err(error),
+            // Deleted since, or something else that doesn't lead anywhere: no reason to miss the others.
+            Err(_) => continue,
         };
         // Before its mount (or after), the file is an ordinary empty one.
         if meta.dev() == own.dev() && meta.ino() != own.ino() {
@@ -284,19 +290,41 @@ fn named_namespaces() -> std::io::Result<Vec<(String, PathBuf, u64)>> {
     Ok(found)
 }
 
-/// Follows mounts and unmounts under [`NAMED`].
+/// Follows mounts and unmounts under [`NAMED`], and looks again when asked to. The only one to look: when it can't tell
+/// which namespaces are mounted, it tries again until it can, as nothing else would before the next mount.
 fn watch_named(namespaces: &Namespaces) -> std::io::Result<()> {
     use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
     let mountinfo = std::fs::File::open(MOUNTS)?;
-    namespaces.sync_named();
+    let look = namespaces
+        .look
+        .get()
+        .ok_or_else(|| std::io::Error::other("nothing to be asked through"))?;
+    let mut failed = false;
     loop {
-        let mut fds = [PollFd::new(mountinfo.as_fd(), PollFlags::POLLPRI)];
-        poll(&mut fds, PollTimeout::NONE).map_err(std::io::Error::from)?;
-        // The change is acknowledged by reading the file again from its start.
+        if let Err(error) = namespaces.sync_named() {
+            if !failed {
+                warn!(%error, "looking for named network namespaces; trying again");
+            }
+            failed = true;
+        } else {
+            failed = false;
+        }
+        let wait = if failed {
+            PollTimeout::try_from(RETRY).unwrap_or(PollTimeout::MAX)
+        } else {
+            PollTimeout::NONE
+        };
+        let mut fds = [
+            PollFd::new(mountinfo.as_fd(), PollFlags::POLLPRI),
+            PollFd::new(look.as_fd(), PollFlags::POLLIN),
+        ];
+        poll(&mut fds, wait).map_err(std::io::Error::from)?;
+        // Both are acknowledged before looking: what changes from here on is told again.
+        let _ = rustix::io::read(look, &mut [0_u8; 8]);
+        // The mounts' change is by reading the file again from its start.
         let mut file = &mountinfo;
         let _ = std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(0));
         let _ = std::io::Read::read_to_end(&mut file, &mut Vec::new());
-        namespaces.sync_named();
     }
 }
 

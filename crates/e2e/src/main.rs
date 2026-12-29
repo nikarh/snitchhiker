@@ -448,6 +448,10 @@ const SCENARIOS: &[Scenario] = &[
         containers::a_rootless_containers_lost_queue_leaves_it_to_the_host,
     ),
     (
+        "containers/a-container-that-ends-without-its-queue-is-let-go",
+        containers::a_container_that_ends_without_its_queue_is_let_go,
+    ),
+    (
         "containers/an-answer-decides-nothing-in-another-namespace",
         containers::an_answer_decides_nothing_in_another_namespace,
     ),
