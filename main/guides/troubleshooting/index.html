@@ -96,6 +96,7 @@
 <ul>
 <li><strong>The configuration doesn’t parse</strong>: the log says what is wrong and where. The <a href="/snitchhiker/main/reference/configuration/">configuration reference</a> has every key.</li>
 <li><strong>The eBPF programs don’t load</strong>: the daemon needs Linux 6.5 or newer with BTF (<code dir="auto">/sys/kernel/btf/vmlinux</code>), and the capabilities its unit grants (<a href="/snitchhiker/main/install/linux/">Install</a>). It doesn’t start without them rather than decide connections whose program it can’t know.</li>
+<li><strong><code dir="auto">status</code> warns that programs aren’t seen being executed</strong>: the daemon runs, but the kernel refused the program that watches for it (the log says why). A program that connects and at once executes another may then be taken for the one it became.</li>
 <li><strong>Another program uses the queues</strong>: NFQUEUE numbers 0 to 4 by default. Move Snitchhiker’s with <a href="/snitchhiker/main/reference/configuration/#queue-queues"><code dir="auto">queue</code></a>.</li>
 </ul>
 <p>A start that fails removes the daemon’s tables, so connections aren’t blocked while it can’t run. With <code dir="auto">fail = "closed"</code>, they are while it is stopped or restarting after a crash (until it crashed 3 times in 5 minutes); on a machine you reach over the network, keep <code dir="auto">fail = "open"</code>. <code dir="auto">sudo snitchhikerd cleanup</code> removes the tables by hand.</p>

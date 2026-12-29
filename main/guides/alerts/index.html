@@ -80,6 +80,14 @@
 <td>The daemon’s queues overflowed: new connections were refused while that lasted.</td>
 </tr>
 <tr>
+<td>Deciding inside a network namespace was interrupted, or fails</td>
+<td>The daemon’s queue inside a <a href="/snitchhiker/main/guides/containers/">rootless container’s or a named namespace</a> failed, or couldn’t be set up. It is tried again, at first every second and later every ten. Until it works, a named namespace’s connections aren’t decided, and a rootless container’s are decided on the host, where their program isn’t known.</td>
+</tr>
+<tr>
+<td>Deciding inside a network namespace works</td>
+<td>After an alert that it fails: the queue is set up, and has worked for ten seconds.</td>
+</tr>
+<tr>
 <td>Connections weren’t recorded</td>
 <td>The database couldn’t keep up, so some decided connections are missing from the history.</td>
 </tr>

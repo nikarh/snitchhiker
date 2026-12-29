@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"constant":["BATCH","SHUTDOWN"],"enum":["AnswerError","Error"],"fn":["asks","now_ms","policy_action","queue_lost","remove_tables","shutting_down","table_missing"],"struct":["Daemon","Shared"]};
+window.SIDEBAR_ITEMS = {"constant":["BATCH","SHUTDOWN"],"enum":["AnswerError","Error"],"fn":["asks","now_ms","policy_action","remove_tables","shutting_down","table_missing"],"struct":["Daemon","Shared"]};
