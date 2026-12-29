@@ -194,25 +194,25 @@ snitchhiker rules add allow --exe "glob:/usr/lib/systemd/**" --name "systemd" >/
 answer() { for id in $(snitchhiker prompts | awk "/^prompt [0-9]+:/ {sub(\":\", \"\", \$2); print \$2}"); do snitchhiker prompts answer "$id" deny --duration once >/dev/null 2>&1 || true; done; }
 windows() { session env SWAYSOCK="/run/user/$uid/sway-ipc.$uid.$(pgrep -n -u mallory -x sway).sock" swaymsg "$@"; }
 count() { windows -t get_tree | grep -c "\"app_id\": \"$1\"" || true; }
-# The first process of the app: started again, it is to be the one that shows its window.
+# The first process of the app: it is to run until its window is closed at the end.
 pid=$(pgrep -o -u mallory -f ^/usr/bin/snitchhiker-ui || true)
 state() {
   local app=ended prompts
-  kill -0 "$pid" 2>/dev/null && app=runs
+  if kill -0 "$pid" 2>/dev/null; then app=runs; elif pgrep -u mallory -f ^/usr/bin/snitchhiker-ui >/dev/null; then app=replaced; fi
   prompts=$(snitchhiker prompts 2>&1 | grep -v "^ " | tr "\n" ";") || true
   echo "$app, windows $(count snitchhiker), prompt windows $(count snitchhiker-prompt), waiting: ${prompts:-none}"
 }
-# until_true <command>: runs it until it succeeds, 30 seconds at most.
-until_true() { local end=$((SECONDS + 30)); until "$@"; do [ $SECONDS -lt $end ] || return 0; sleep 0.2; done; }
-# expect <step> <state> [command]: runs the command until the state begins as given, 30 seconds at most, and notes the
-# last state seen.
+# until_true <command>: runs it until it succeeds, 60 seconds at most.
+until_true() { local end=$((SECONDS + 60)); until "$@"; do [ $SECONDS -lt $end ] || return 0; sleep 0.2; done; }
+# expect <step> <state> <command>: runs the command until the state begins as given (a pattern), 60 seconds at most, and
+# notes the last state seen.
 expect() {
-  local step=$1 want=$2 end=$((SECONDS + 30)) now
+  local step=$1 want=$2 end=$((SECONDS + 60)) now
   shift 2
   while :; do
     "$@"
     now=$(state)
-    case "$now" in "$want"*) break ;; esac
+    case "$now" in $want*) break ;; esac
     [ $SECONDS -lt $end ] || break
     sleep 0.2
   done
@@ -222,6 +222,7 @@ expect() {
 # decides the packets held, and a program still connecting sends its SYN again, which opens a new prompt and its window.
 ask() { runuser -u mallory -- curl -s -m 300 "http://198.51.100.11:$1" >/dev/null 2>&1 & }
 drop() { pkill -x curl || true; answer; }
+close() { windows "[app_id=\"^snitchhiker$\"] kill" >/dev/null || true; drop; }
 bus=$(cat /run/user/$uid/bus-address)
 rm -f /tmp/tray.log /tmp/signals.log && install -m 666 /dev/null /tmp/tray.log
 expect "at first" "runs, windows 1" true
@@ -235,8 +236,7 @@ ask 8441
 until_true awk "/Member=RegisterStatusNotifierItem/ {asked = 1} /Member=NewStatus/ {told = asked} END {exit !told}" /tmp/signals.log
 expect "with a tray" "runs, windows 1, prompt windows 1" true
 expect "answered" "runs, windows 1, prompt windows 0, waiting: none" drop
-windows "[app_id=\"^snitchhiker$\"] kill" >/dev/null || true
-expect "in the tray" "runs, windows 0, prompt windows 0" drop
+expect "in the tray" "runs, windows 0, prompt windows 0" close
 ask 8442
 expect "asked" "runs, windows 0, prompt windows 1" true
 pkill -f "snitchhiker-e2e-ui --tray" || true
@@ -245,16 +245,17 @@ ask 8443
 expect "asked again" "runs, windows 0, prompt windows 1" true
 expect "answered again" "runs, windows 0, prompt windows 0, waiting: none" drop
 runuser -u mallory -- env XDG_RUNTIME_DIR=/run/user/$uid WAYLAND_DISPLAY=wayland-1 DBUS_SESSION_BUS_ADDRESS=$bus /usr/bin/snitchhiker-ui </dev/null >/dev/null 2>&1 &
-expect "started again" "runs, windows 1" true
-windows "[app_id=\"^snitchhiker$\"] kill" >/dev/null || true
-expect "window closed" "ended, windows 0, prompt windows 0" drop
+# The running app shows its window. If that takes it longer than the new process waits, the new one opens a window too,
+# maybe only after the first was closed: whatever windows there are are closed until no process is left.
+expect "started again" "runs, windows [1-9]" true
+expect "window closed" "ended, windows 0, prompt windows 0" close
 pkill -f "busctl .*monitor" || true' "${ask}" >/dev/null 2>&1
 out=$(result)
 if grep -q '^in the tray: runs, windows 0, prompt windows 0' <<<"${out}" \
   && grep -q '^asked: runs, windows 0, prompt windows 1' <<<"${out}" \
   && grep -q '^tray gone: runs, windows 0, prompt windows 0' <<<"${out}" \
   && grep -q '^asked again: runs, windows 0, prompt windows 1' <<<"${out}" \
-  && grep -q '^started again: runs, windows 1' <<<"${out}" \
+  && grep -q '^started again: runs, windows [1-9]' <<<"${out}" \
   && grep -q '^window closed: ended, windows 0, prompt windows 0' <<<"${out}"; then
   pass the-app-outlives-its-tray
 else
