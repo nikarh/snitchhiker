@@ -1,1 +1,1 @@
-window.SIDEBAR_ITEMS = {"fn":["wait_for"]};
+window.SIDEBAR_ITEMS = {"fn":["follow"]};
