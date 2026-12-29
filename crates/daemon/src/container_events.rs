@@ -30,16 +30,13 @@ pub fn spawn(daemon: &Arc<Daemon>) -> std::io::Result<()> {
         std::thread::Builder::new()
             .name(format!("{runtime}-events"))
             .spawn(move || {
-                loop {
-                    match follow(&daemon, runtime, socket) {
+                let error = crate::sockets::follow(Path::new(socket), |stream| {
+                    match follow(&daemon, runtime, stream) {
                         Ok(()) => debug!(runtime, "the event stream ended"),
                         Err(error) => debug!(runtime, %error, "following the events"),
                     }
-                    if let Err(error) = crate::sockets::wait_for(Path::new(socket)) {
-                        warn!(runtime, %error, "waiting for the runtime; its events are no longer followed");
-                        return;
-                    }
-                }
+                });
+                warn!(runtime, %error, "waiting for the runtime; its events are no longer followed");
             })?;
     }
     Ok(())
@@ -52,8 +49,7 @@ enum Event {
     Renamed(String),
 }
 
-fn follow(daemon: &Daemon, runtime: &str, socket: &str) -> std::io::Result<()> {
-    let mut stream = UnixStream::connect(socket)?;
+fn follow(daemon: &Daemon, runtime: &str, mut stream: UnixStream) -> std::io::Result<()> {
     // HTTP/1.0: the events come as JSON objects, one per line, until the runtime closes the stream.
     let filters = "%7B%22type%22%3A%5B%22container%22%5D%7D";
     write!(
