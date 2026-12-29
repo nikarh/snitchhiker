@@ -2,7 +2,8 @@
 //! fails when one is over.
 //!
 //! - deciding a connection against 10 000 rules: p99 under 50 µs;
-//! - ingesting events on one writer: at least 50 000 a second;
+//! - ingesting events on one writer: at least 50 000 a second, and as much less on a machine slower than the budget is
+//!   meant for as that one is slower at plain SQLite work;
 //! - every kind of history query on a large database: under 20 ms.
 //!
 //! The database has `SNITCHHIKER_BENCH_EVENTS` events (1 000 000 by default; `mise run bench:full` uses 10 000 000)
@@ -40,6 +41,14 @@ use snitchhiker_daemon::store::{Dimension, Event, Source, Store};
 
 const DECIDE_P99: Duration = Duration::from_micros(50);
 const INGEST_PER_SEC: f64 = 50_000.0;
+/// What the rate of [`Reference`] is on the machine that [`INGEST_PER_SEC`] is meant for. Machines of different speed and
+/// make ingest 0.34 to 0.46 events for each of its rows: the budget is at least 16 % under what each of them does.
+const REFERENCE_PER_SEC: f64 = 170_000.0;
+/// The rows [`Reference`] writes.
+const REFERENCE_ROWS: u64 = 600_000;
+/// The parts ingestion and the reference are done in, by turns: a machine that gets slower or faster on the way does so
+/// for both.
+const PARTS: u64 = 40;
 const QUERY: Duration = Duration::from_millis(20);
 const DAY_MS: u64 = 86_400_000;
 /// When the history starts: 2026-01-01.
@@ -162,6 +171,85 @@ fn thread_cpu() -> Option<Duration> {
     Some(Duration::from_nanos(nanos))
 }
 
+/// The time some work took: the CPU time of its thread, and wall time (both of them wall time where there is no
+/// schedstat).
+#[derive(Default)]
+struct Took {
+    cpu: Duration,
+    wall: Duration,
+}
+
+impl Took {
+    /// Adds what `work` takes.
+    fn add(&mut self, work: impl FnOnce()) {
+        let started = Instant::now();
+        let cpu_started = thread_cpu();
+        work();
+        let wall = started.elapsed();
+        self.wall += wall;
+        self.cpu += match (cpu_started, thread_cpu()) {
+            (Some(from), Some(to)) if to > from => to.saturating_sub(from),
+            _ => wall,
+        };
+    }
+}
+
+/// Plain SQLite work, in the writer's batches and with its settings: rows with an index and a count, at places all over
+/// a database larger than the cache. None of the store's code is in it, so it tells a slow machine from a slow store.
+struct Reference {
+    connection: rusqlite::Connection,
+    rows: u64,
+}
+
+impl Reference {
+    fn open(path: &std::path::Path) -> Self {
+        let connection = rusqlite::Connection::open(path).unwrap();
+        connection
+            .execute_batch(
+                "PRAGMA journal_mode = WAL;
+                 PRAGMA synchronous = NORMAL;
+                 PRAGMA wal_autocheckpoint = 16384;
+                 PRAGMA cache_size = -8192;
+                 CREATE TABLE plain (id INTEGER PRIMARY KEY, key INTEGER NOT NULL, name TEXT NOT NULL);
+                 CREATE INDEX plain_key ON plain (key, id);
+                 CREATE TABLE counts (key INTEGER NOT NULL, name TEXT NOT NULL, count INTEGER NOT NULL,
+                                      PRIMARY KEY (key, name)) WITHOUT ROWID;",
+            )
+            .unwrap();
+        Self {
+            connection,
+            rows: 0,
+        }
+    }
+
+    /// Writes rows until there are `rows`.
+    fn write_up_to(&mut self, rows: u64) {
+        while self.rows < rows {
+            let end = (self.rows + snitchhiker_daemon::runtime::BATCH as u64).min(rows);
+            let transaction = self.connection.transaction().unwrap();
+            {
+                let mut row = transaction
+                    .prepare_cached("INSERT INTO plain (key, name) VALUES (?1, ?2)")
+                    .unwrap();
+                let mut count = transaction
+                    .prepare_cached(
+                        "INSERT INTO counts VALUES (?1, ?2, 1)
+                         ON CONFLICT (key, name) DO UPDATE SET count = count + 1",
+                    )
+                    .unwrap();
+                for i in self.rows..end {
+                    let key = (i.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 44).cast_signed();
+                    let name = format!("host{}.example.net", key % 3000);
+                    row.execute((key, &name)).unwrap();
+                    count.execute((key % 200_000, &name)).unwrap();
+                }
+            }
+            transaction.commit().unwrap();
+            self.rows = end;
+        }
+    }
+}
+
 /// The `i`th event of the history, shaped like a busy workstation's: 300 programs, each talking to its own few of
 /// 3000 hosts, the busiest program and hosts taking most of the traffic (a Zipf-like spread), and one connection in
 /// a hundred to a name never seen before (CDN shards, trackers): 10 000 new names a million events.
@@ -228,35 +316,36 @@ fn store(count: u64) -> Vec<String> {
         .collect();
     let mut over = Vec::new();
 
-    // Ingestion: in the writer's batches.
-    let started = Instant::now();
-    let cpu_started = thread_cpu();
+    // Ingestion: in the writer's batches. The budget is the writer's own work: its CPU time, not the time a shared
+    // machine's other tenants held the CPU. CI runners also differ in what they get done in that time, by more than
+    // half: the budget goes down with what plain SQLite manages on this one.
+    let mut reference = Reference::open(&dir.join("reference.db"));
+    let (mut ingestion, mut plain) = (Took::default(), Took::default());
     let mut recorded = Vec::new();
     let mut batch = Vec::with_capacity(snitchhiker_daemon::runtime::BATCH);
-    for i in 0..count {
-        batch.push(event(i, count, &exes, &hosts));
-        if batch.len() == snitchhiker_daemon::runtime::BATCH {
-            store.record(&batch, &mut recorded).unwrap();
-            batch.clear();
-        }
-        if (i + 1) % 1_000_000 == 0 {
-            let rate = (i + 1) as f64 / started.elapsed().as_secs_f64();
-            println!("  {} M events: {rate:.0}/s so far", (i + 1) / 1_000_000);
-        }
+    for part in 0..PARTS {
+        plain.add(|| reference.write_up_to(REFERENCE_ROWS * (part + 1) / PARTS));
+        ingestion.add(|| {
+            for i in count * part / PARTS..count * (part + 1) / PARTS {
+                batch.push(event(i, count, &exes, &hosts));
+                if batch.len() == snitchhiker_daemon::runtime::BATCH || i + 1 == count {
+                    store.record(&batch, &mut recorded).unwrap();
+                    batch.clear();
+                }
+            }
+        });
     }
-    store.record(&batch, &mut recorded).unwrap();
-    let wall = count as f64 / started.elapsed().as_secs_f64();
-    // The budget is the writer's own work: its CPU time, not the time a shared machine's other tenants held the CPU
-    // (CI runners' wall-clock rates differ by half from one run to the next). Wall time where there is no schedstat.
-    let rate = match (cpu_started, thread_cpu()) {
-        (Some(from), Some(to)) if to > from => count as f64 / to.saturating_sub(from).as_secs_f64(),
-        _ => wall,
-    };
+    drop(reference);
+    let rate = count as f64 / ingestion.cpu.as_secs_f64();
+    let wall = count as f64 / ingestion.wall.as_secs_f64();
+    let plain = REFERENCE_ROWS as f64 / plain.cpu.as_secs_f64();
+    let budget = INGEST_PER_SEC * (plain / REFERENCE_PER_SEC).min(1.0);
+    println!("plain SQLite: {plain:.0} rows/s ({REFERENCE_PER_SEC}/s for the full budget)");
     println!(
-        "ingest {count} events: {rate:.0}/s of the writer's CPU time, {wall:.0}/s of wall time (budget {INGEST_PER_SEC}/s)"
+        "ingest {count} events: {rate:.0}/s of the writer's CPU time, {wall:.0}/s of wall time (budget {budget:.0}/s)"
     );
-    if rate < INGEST_PER_SEC {
-        over.push(format!("ingestion: {rate:.0}/s < {INGEST_PER_SEC}/s"));
+    if rate < budget {
+        over.push(format!("ingestion: {rate:.0}/s < {budget:.0}/s"));
     }
 
     let size = std::fs::metadata(dir.join("state.db")).map_or(0, |m| m.len());
