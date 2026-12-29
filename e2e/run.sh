@@ -88,9 +88,12 @@ fi
 
 # Boot ordering, outside the runner (a reboot would end it): the packaged service, enabled, is up and its table in
 # place before the network is, so nothing gets out undecided at boot. Only the start matters: the VM goes down at once,
-# without waiting for whatever the scenarios left running to stop. It is in the first share.
+# and doesn't wait for its clock to be synchronized before it lets us in (Arch's image does): the network comes up after
+# the daemon, by when systemd-timesyncd has tried all its servers in vain and pauses for half a minute. It is in the
+# first share.
 if [[ ${share:-1/} == 1/* && ( -z ${1:-} || boot/daemon-is-up-before-the-network == *"${1}"* ) ]]; then
-  e2e/vm.sh node ssh 'sudo systemctl enable snitchhikerd >/dev/null 2>&1; sync; sudo systemctl reboot --force' || true
+  e2e/vm.sh node ssh 'sudo systemctl enable snitchhikerd >/dev/null 2>&1
+    sudo systemctl mask systemd-time-wait-sync >/dev/null 2>&1; sync; sudo systemctl reboot --force' || true
   sleep 5
   for _ in $(seq 1 90); do
     e2e/vm.sh node ssh true >/dev/null 2>&1 && break
