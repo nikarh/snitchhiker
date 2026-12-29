@@ -4,9 +4,12 @@
 # what the daemon then says, with the command line.
 #
 #   e2e/desktop.sh            all scenarios
+#
+# SNITCHHIKER_E2E_SHOTS: where the screenshots go (a new temporary directory by default).
 set -euo pipefail
 cd "$(dirname "$0")/.."
-shots=$(mktemp -d)
+shots=${SNITCHHIKER_E2E_SHOTS:-$(mktemp -d)}
+mkdir -p "${shots}"
 failed=0
 ask='mode = "enforce"
 no_match = "ask"
