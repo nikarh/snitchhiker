@@ -364,6 +364,10 @@ const SCENARIOS: &[Scenario] = &[
         names::host_rules_match_resolved_names,
     ),
     (
+        "names/lost-answers-raise-an-alert",
+        names::lost_answers_raise_an_alert,
+    ),
+    (
         "names/unsolicited-answers-teach-nothing",
         names::unsolicited_answers_teach_nothing,
     ),
@@ -444,6 +448,10 @@ const SCENARIOS: &[Scenario] = &[
         containers::a_rootless_containers_lost_queue_leaves_it_to_the_host,
     ),
     (
+        "containers/a-container-that-ends-without-its-queue-is-let-go",
+        containers::a_container_that_ends_without_its_queue_is_let_go,
+    ),
+    (
         "containers/an-answer-decides-nothing-in-another-namespace",
         containers::an_answer_decides_nothing_in_another_namespace,
     ),
@@ -462,6 +470,10 @@ const SCENARIOS: &[Scenario] = &[
     (
         "containers/docker-on-its-nftables-backend-is-decided-too",
         containers::docker_on_its_nftables_backend_is_decided_too,
+    ),
+    (
+        "containers/a-burst-of-nftables-changes-doesnt-end-deciding-in-a-namespace",
+        containers::a_burst_of_nftables_changes_doesnt_end_deciding_in_a_namespace,
     ),
     (
         "containers/the-packaged-service-decides-inside-hundreds-of-namespaces",

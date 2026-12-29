@@ -14,7 +14,7 @@ use hickory_proto::rr::rdata::A;
 use hickory_proto::rr::{Name, RData, Record, RecordType};
 
 use crate::daemon::Running;
-use crate::util::check;
+use crate::util::{check, eventually, run};
 
 const RESOLVER: &str = "127.0.0.2:53";
 const NAME: &str = "app.example.test";
@@ -167,6 +167,53 @@ pub fn host_rules_match_resolved_names() -> Result<(), String> {
             .any(|l| l.contains("allow") && l.contains(&format!("{NAME}:{port}"))),
         "the history doesn't show the connection's host name",
         &events,
+    )
+}
+
+/// More DNS answers than the queue names are learned from has room for, while the daemon reads none: an alert says that
+/// answers were lost, and none that connections were refused.
+pub fn lost_answers_raise_an_alert() -> Result<(), String> {
+    // The queue holds 4096.
+    const ANSWERS: usize = 9000;
+    let daemon = Running::start("names-lost", "mode = \"enforce\"\nno_match = \"allow\"\n")?;
+    let resolver = UdpSocket::bind(RESOLVER).map_err(|e| format!("resolver: {e}"))?;
+    let client = UdpSocket::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+    // Decided once, then an exchange that both sides have taken part in: what follows waits for no decision.
+    let mut buffer = [0_u8; 512];
+    for socket in [&resolver, &client] {
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .map_err(|e| e.to_string())?;
+    }
+    client
+        .send_to(b"question", RESOLVER)
+        .map_err(|e| e.to_string())?;
+    let (_, from) = resolver
+        .recv_from(&mut buffer)
+        .map_err(|e| format!("no question: {e}"))?;
+    resolver
+        .send_to(b"answer", from)
+        .map_err(|e| e.to_string())?;
+    client
+        .recv_from(&mut buffer)
+        .map_err(|e| format!("no answer: {e}"))?;
+    let pid = daemon.pid()?.to_string();
+    run("kill", &["-STOP", &pid])?;
+    for _ in 0..ANSWERS {
+        let _ = resolver.send_to(b"answer", from);
+    }
+    run("kill", &["-CONT", &pid])?;
+    // Losses are looked for once a minute.
+    let mut alerts = String::new();
+    eventually(Duration::from_secs(90), || {
+        alerts = daemon.cli(&["alerts"]).unwrap_or_default();
+        alerts.contains("dropped DNS answers")
+    });
+    check(
+        alerts.matches("dropped DNS answers").count() == 1
+            && !alerts.contains("waiting for a decision"),
+        "lost DNS answers didn't raise one alert about them",
+        &alerts,
     )
 }
 

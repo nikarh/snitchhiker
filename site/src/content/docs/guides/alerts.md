@@ -12,8 +12,9 @@ An alert is something worth looking at that doesn't need an answer now, unlike a
 | Alert | When |
 | --- | --- |
 | The daemon stopped unexpectedly | At start, when the last run didn't stop cleanly: it crashed, was killed, or the machine lost power. |
-| Something removed an nftables table | Another tool deleted the daemon's table or the [system firewall](/guides/system-firewall/)'s (a `nft flush ruleset`, typically). The table is put back at once. |
+| Something removed an nftables table | Another tool deleted the daemon's table or the [system firewall](/guides/system-firewall/)'s (a `nft flush ruleset`, typically). The table is put back at once. Only a deleted table is noticed, not rules changed or flushed inside it. |
 | The kernel dropped packets waiting for a decision | The daemon's queues overflowed: new connections were refused while that lasted. |
+| The kernel dropped DNS answers | The queue names are learned from overflowed: names may be missing until programs ask again. |
 | Deciding inside a network namespace was interrupted, or fails | The daemon's queue inside a [rootless container's or a named namespace](/guides/containers/) failed, or couldn't be set up. It is tried again, at first every second and later every ten. Until it works, a named namespace's connections aren't decided, and a rootless container's are decided on the host, where their program isn't known. |
 | Deciding inside a network namespace works | After an alert that it fails: the queue is set up, and has worked for ten seconds. |
 | Connections weren't recorded | The database couldn't keep up, so some decided connections are missing from the history. |

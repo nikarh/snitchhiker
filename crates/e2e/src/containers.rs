@@ -865,7 +865,7 @@ pub fn a_lost_queue_is_set_up_again_in_its_namespace() -> Result<(), String> {
 /// decide inside. It does once it can, and tells that it couldn't.
 pub fn a_namespace_that_cant_be_set_up_at_first_is_decided() -> Result<(), String> {
     // How many it takes to find one and to set its queue up is the daemon's business: all around it are tried.
-    const FREE: std::ops::RangeInclusive<u64> = 4..=10;
+    const FREE: std::ops::RangeInclusive<u64> = 2..=10;
     let daemon = Running::start("netns-first", "mode = \"enforce\"\nno_match = \"deny\"\n")?;
     let mut undecided = Vec::new();
     let mut told = 0;
@@ -972,6 +972,48 @@ pub fn a_rootless_containers_lost_queue_leaves_it_to_the_host() -> Result<(), St
             && alerts.contains("its connections are decided on the host"),
         "the alert doesn't say whose queue failed and what holds meanwhile",
         &alerts,
+    )
+}
+
+/// A rootless container ends while its queue can't be set up again, and while the daemon can't look which named
+/// namespaces there are either: the daemon leaves the container's namespace all the same, which would live on with it.
+pub fn a_container_that_ends_without_its_queue_is_let_go() -> Result<(), String> {
+    podman()?;
+    let daemon = Running::start(
+        "containers-ended",
+        "mode = \"enforce\"\nno_match = \"deny\"\n",
+    )?;
+    podman_rules(&daemon)?;
+    let _ = rootless(&["rm", "-f", "e2e-rootless"]);
+    rootless(&["run", "-d", "--name", "e2e-rootless", IMAGE, "sleep", "120"])?;
+    let connect = format!("'{WGET} http://203.0.113.91:8094/'");
+    let _ = rootless(&["exec", "e2e-rootless", "sh", "-c", &connect]);
+    let pid = rootless(&["inspect", "-f", "'{{.State.Pid}}'", "e2e-rootless"])?;
+    let inside = |command: &[&str]| run("nsenter", &[&["-t", pid.trim(), "-n"], command].concat());
+    let bound =
+        || inside(&["cat", "/proc/net/netfilter/nfnetlink_queue"]).is_ok_and(|q| !q.is_empty());
+    let first = eventually(Duration::from_secs(10), bound);
+    let limits = lose_queue(&daemon, |path| inside(&["nft", "-f", path]))?;
+    let lost = eventually(Duration::from_secs(20), || !bound());
+    let threads = format!(
+        "cat /proc/{}/task/*/comm | grep -q '^netns-[0-9]'",
+        daemon.pid()?
+    );
+    let inside_until = run("sh", &["-c", &threads]).is_ok();
+    let removed = rootless(&["rm", "-f", "-t", "0", "e2e-rootless"]);
+    let let_go = eventually(Duration::from_secs(20), || {
+        run("sh", &["-c", &threads]).is_err()
+    });
+    daemon.limit_files(&limits)?;
+    check(
+        first && lost && inside_until && removed.is_ok(),
+        "the container's queue wasn't set up and lost, or the container didn't end",
+        &format!("set up {first}, lost {lost}, tried again {inside_until}, removed {removed:?}"),
+    )?;
+    check(
+        let_go,
+        "the daemon stays in the namespace of a container that ended",
+        "its thread is still there",
     )
 }
 
@@ -1091,6 +1133,77 @@ pub fn the_packaged_service_sees_the_first_named_namespace() -> Result<(), Strin
         tables.as_ref().is_ok_and(|t| t.contains("snitchhiker")),
         "the daemon doesn't decide inside the namespace",
         &format!("{tables:?}\n{}", log.unwrap_or_default()),
+    )
+}
+
+/// So many nftables changes in a namespace that their announcements overflow the daemon's socket: it stays in the
+/// namespace, takes none of them for its table's removal, and still puts the table back when it is removed.
+pub fn a_burst_of_nftables_changes_doesnt_end_deciding_in_a_namespace() -> Result<(), String> {
+    use std::fmt::Write as _;
+    const RULES: &str = "/tmp/snitchhiker-daemon-test/burst.nft";
+    let daemon = Running::start("netns-burst", "mode = \"enforce\"\nno_match = \"deny\"\n")?;
+    let _ = run("ip", &["netns", "del", "e2e-burst"]);
+    run("ip", &["netns", "add", "e2e-burst"])?;
+    thread::sleep(Duration::from_secs(1));
+    let nft = |args: &[&str]| {
+        let mut all = vec!["netns", "exec", "e2e-burst", "nft"];
+        all.extend(args);
+        run("ip", &all)
+    };
+    let removals = |alerts: &str| {
+        alerts
+            .matches("Something in a container removed the daemon's nftables table there")
+            .count()
+    };
+    let mut rules = "table inet burst {\n chain c {\n".to_owned();
+    for port in 1..=20_000 {
+        let _ = writeln!(rules, "  tcp dport {port} accept");
+    }
+    rules.push_str(" }\n}\n");
+    std::fs::write(RULES, rules).map_err(|e| e.to_string())?;
+    // Paused, the daemon reads nothing: the announcements are sure to overflow.
+    let pid = daemon.pid()?.to_string();
+    let burst_and = |then: &dyn Fn() -> Result<String, String>| {
+        run("kill", &["-STOP", &pid])?;
+        let done = nft(&["-f", RULES]).and_then(|_| then());
+        run("kill", &["-CONT", &pid])?;
+        thread::sleep(Duration::from_secs(1));
+        done
+    };
+    let delete = || nft(&["delete", "table", "inet", "snitchhiker"]);
+    let state = || -> Result<(bool, usize), String> {
+        let there = nft(&["list", "table", "inet", "snitchhiker"]).is_ok();
+        Ok((there, removals(&daemon.cli(&["alerts"])?)))
+    };
+    burst_and(&|| Ok(String::new()))?;
+    let after_burst = state()?;
+    // A removal whose own announcement is lost.
+    burst_and(&delete)?;
+    let after_lost = state()?;
+    delete()?;
+    thread::sleep(Duration::from_secs(1));
+    let after_removal = state()?;
+    let _ = run("ip", &["netns", "del", "e2e-burst"]);
+    let log = std::fs::read_to_string("/tmp/snitchhiker-daemon-test/netns-burst/daemon.log")
+        .unwrap_or_default();
+    let found = format!(
+        "(table there, alerts) after the burst: {after_burst:?}, after a removal in a burst: {after_lost:?}, after \
+         another: {after_removal:?}\n{log}"
+    );
+    check(
+        after_burst == (true, 0),
+        "changes to other tables were taken for the removal of the daemon's",
+        &found,
+    )?;
+    check(
+        after_lost == (true, 1),
+        "a table removed during a burst of changes wasn't put back with one alert",
+        &found,
+    )?;
+    check(
+        after_removal == (true, 2),
+        "after a burst of changes, a removed table wasn't put back with one alert",
+        &found,
     )
 }
 
