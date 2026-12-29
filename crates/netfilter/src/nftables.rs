@@ -739,6 +739,72 @@ impl Expressions<'_> {
     }
 }
 
+/// The nftables changes of the namespace it was opened in, as the kernel announces them (the `NFNLGRP_NFTABLES`
+/// multicast group): for noticing at once that a table was deleted, without asking again and again.
+#[derive(Debug)]
+pub struct Monitor {
+    socket: netlink_sys::Socket,
+    receive: Vec<u8>,
+}
+
+const NFNLGRP_NFTABLES: u32 = 7;
+
+impl Monitor {
+    pub fn open() -> std::io::Result<Self> {
+        let mut socket = netlink_sys::Socket::new(netlink_sys::protocols::NETLINK_NETFILTER)?;
+        socket.bind_auto()?;
+        socket.add_membership(NFNLGRP_NFTABLES)?;
+        Ok(Self {
+            socket,
+            receive: Vec::with_capacity(1 << 16),
+        })
+    }
+
+    /// Reads what the kernel announced; whether any of the tables `names` was deleted, or may have been.
+    pub fn deleted_any(&mut self, names: &[&str]) -> std::io::Result<bool> {
+        Ok(self.deletions(names)? != Some(0))
+    }
+
+    /// Reads what the kernel announced: how many deletions of the `inet` tables `names`. None when announcements were lost,
+    /// the receive buffer having overflowed.
+    pub fn deletions(&mut self, names: &[&str]) -> std::io::Result<Option<usize>> {
+        self.receive.clear();
+        match self.socket.recv(&mut self.receive, 0) {
+            Err(error) if error.raw_os_error() == Some(ENOBUFS) => {
+                // This socket would lose more, without another error, until its buffer is empty. A new one gets
+                // whatever is announced from here on.
+                *self = Self::open()?;
+                return Ok(None);
+            }
+            received => received?,
+        };
+        let mut deleted: usize = 0;
+        for message in crate::netlink::messages(&self.receive) {
+            if message.kind != (NFNL_SUBSYS_NFTABLES << 8) | NFT_MSG_DELTABLE
+                || message.body.first() != Some(&NFPROTO_INET)
+            {
+                continue;
+            }
+            let body = message
+                .body
+                .get(crate::netlink::NFGENMSG_LEN..)
+                .unwrap_or_default();
+            let ours = crate::netlink::attributes(body).any(|(kind, value)| {
+                let value = value.strip_suffix(&[0]).unwrap_or(value);
+                kind == NFTA_TABLE_NAME && names.iter().any(|name| value == name.as_bytes())
+            });
+            deleted = deleted.saturating_add(usize::from(ours));
+        }
+        Ok(Some(deleted))
+    }
+}
+
+impl std::os::fd::AsFd for Monitor {
+    fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+        self.socket.as_fd()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -877,71 +943,5 @@ mod tests {
         let batch = encode_remove(&mut writer, "snitchhiker", 5);
         assert_eq!(kinds(&writer).len(), 4);
         assert_eq!((batch.first, batch.last), (6, 7));
-    }
-}
-
-/// The nftables changes of the namespace it was opened in, as the kernel announces them (the `NFNLGRP_NFTABLES`
-/// multicast group): for noticing at once that a table was deleted, without asking again and again.
-#[derive(Debug)]
-pub struct Monitor {
-    socket: netlink_sys::Socket,
-    receive: Vec<u8>,
-}
-
-const NFNLGRP_NFTABLES: u32 = 7;
-
-impl Monitor {
-    pub fn open() -> std::io::Result<Self> {
-        let mut socket = netlink_sys::Socket::new(netlink_sys::protocols::NETLINK_NETFILTER)?;
-        socket.bind_auto()?;
-        socket.add_membership(NFNLGRP_NFTABLES)?;
-        Ok(Self {
-            socket,
-            receive: Vec::with_capacity(1 << 16),
-        })
-    }
-
-    /// Reads what the kernel announced; whether any of the tables `names` was deleted, or may have been.
-    pub fn deleted_any(&mut self, names: &[&str]) -> std::io::Result<bool> {
-        Ok(self.deletions(names)? != Some(0))
-    }
-
-    /// Reads what the kernel announced: how many deletions of the `inet` tables `names`. None when announcements were lost,
-    /// the receive buffer having overflowed.
-    pub fn deletions(&mut self, names: &[&str]) -> std::io::Result<Option<usize>> {
-        self.receive.clear();
-        match self.socket.recv(&mut self.receive, 0) {
-            Err(error) if error.raw_os_error() == Some(ENOBUFS) => {
-                // This socket would lose more, without another error, until its buffer is empty. A new one gets
-                // whatever is announced from here on.
-                *self = Self::open()?;
-                return Ok(None);
-            }
-            received => received?,
-        };
-        let mut deleted: usize = 0;
-        for message in crate::netlink::messages(&self.receive) {
-            if message.kind != (NFNL_SUBSYS_NFTABLES << 8) | NFT_MSG_DELTABLE
-                || message.body.first() != Some(&NFPROTO_INET)
-            {
-                continue;
-            }
-            let body = message
-                .body
-                .get(crate::netlink::NFGENMSG_LEN..)
-                .unwrap_or_default();
-            let ours = crate::netlink::attributes(body).any(|(kind, value)| {
-                let value = value.strip_suffix(&[0]).unwrap_or(value);
-                kind == NFTA_TABLE_NAME && names.iter().any(|name| value == name.as_bytes())
-            });
-            deleted = deleted.saturating_add(usize::from(ours));
-        }
-        Ok(Some(deleted))
-    }
-}
-
-impl std::os::fd::AsFd for Monitor {
-    fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
-        self.socket.as_fd()
     }
 }
