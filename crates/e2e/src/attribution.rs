@@ -125,8 +125,11 @@ pub fn tcp_v6() -> Result<(), String> {
 }
 
 pub fn udp_sendto() -> Result<(), String> {
+    // Sending waits for no decision: the program stays until the refusal of its packet (nothing listens there) tells that
+    // it was let through, after its owner was looked up. IP_RECVERR (11) has the socket told.
     let found = first_owner(
-        "import socket\ns = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\ns.sendto(b'x', ('127.0.0.1', 9))",
+        "import socket\ns = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\ns.setsockopt(socket.IPPROTO_IP, 11, 1)\n\
+         s.settimeout(5)\ns.sendto(b'x', ('127.0.0.1', 9))\ntry:\n    s.recv(1)\nexcept OSError:\n    pass",
     )?;
     check_owner(&found, packet::IPPROTO_UDP)
 }
