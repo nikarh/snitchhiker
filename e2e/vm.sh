@@ -105,7 +105,8 @@ download() { # url file
 # by e2e/run.sh, never installed from here.
 packages() {
   case "${DISTRO}" in
-    # The desktop app's tests: a headless Wayland compositor, screenshots, a virtual keyboard (wtype), software Vulkan (no GPU in the VM), fonts.
+    # The desktop app's tests, on Arch only: a headless Wayland compositor, screenshots, a virtual keyboard (wtype),
+    # software Vulkan (no GPU in the VM), fonts.
     # The container tests: Docker, Podman (rootful and rootless, with pasta and slirp4netns), and a static busybox their
     # images are made from (nothing is pulled from a registry). The VM test: libvirt and QEMU, booting the node's own
     # kernel with a busybox initramfs.
@@ -113,11 +114,9 @@ packages() {
       sway grim mako wtype wl-clipboard vulkan-swrast ttf-dejavu libxkbcommon-x11 \
       docker podman passt slirp4netns busybox libvirt qemu-base dnsmasq zstd gnupg ;;
     debian) printf '%s\n' bpftool conntrack curl iproute2 jq nftables polkitd python3 socat sqlite3 strace \
-      sway grim mako-notifier wtype wl-clipboard mesa-vulkan-drivers fonts-dejavu-core libxkbcommon-x11-0 \
       docker.io podman passt slirp4netns uidmap busybox-static systemd-resolved \
       libvirt-daemon-system qemu-system-x86 dnsmasq-base zstd gnupg apt-utils ;;
     fedora) printf '%s\n' bpftool conntrack-tools curl iproute jq nftables polkit python3 socat sqlite strace \
-      sway grim mako wtype wl-clipboard mesa-vulkan-drivers dejavu-sans-fonts libxkbcommon-x11 \
       moby-engine podman passt slirp4netns busybox libvirt-daemon-kvm libvirt-daemon-config-network qemu-kvm \
       dnsmasq zstd cpio gnupg2 createrepo_c rpm-sign ;;
   esac
@@ -180,8 +179,11 @@ provision() {
   boot
   wait_ready 1200
   # A full upgrade may have installed a new kernel: reboot into it before keeping the image, so that every test run
-  # boots the kernel the packages were built for. Unused blocks discarded, so that the image is only what is in it.
-  vm_ssh 'sudo cloud-init clean --logs >/dev/null 2>&1 || true; sudo fstrim -a && sudo poweroff' 2>/dev/null || true
+  # boots the kernel the packages were built for. The packages downloaded are deleted and unused blocks discarded, so
+  # that the image is only what is in it.
+  vm_ssh 'sudo cloud-init clean --logs >/dev/null 2>&1 || true
+    sudo find /var/cache/pacman/pkg /var/cache/apt/archives /var/cache/dnf /var/cache/libdnf5 -type f -delete 2>/dev/null
+    sudo fstrim -a && sudo poweroff' 2>/dev/null || true
   wait_exit 120 || { log "didn't power off; see ${CONSOLE_LOG}"; exit 1; }
   rm -f "${STATE_DIR}/${DISTRO}"-????????????????.qcow2
   qemu-img convert -q -f qcow2 -O qcow2 "${DISK}" "${target}.part"
