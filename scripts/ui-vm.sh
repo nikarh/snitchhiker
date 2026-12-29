@@ -36,12 +36,14 @@ if ! e2e/vm.sh node ssh 'getent group snitchhiker-ui && getent passwd snitchhike
 fi
 e2e/vm.sh node put target/release/snitchhiker-remote /tmp/snitchhiker-remote-ui
 e2e/vm.sh node put target/release/snitchhiker-ui /tmp/snitchhiker-ui
-e2e/vm.sh node put target/release/snitchhiker-e2e /tmp/snitchhiker-e2e-ui
+e2e/vm.sh node put target/release/snitchhiker-e2e /tmp/snitchhiker-e2e-new
 e2e/vm.sh node put target/release/snitchhikerd /tmp/snitchhikerd-ui
 e2e/vm.sh node ssh "sudo bash -s" <<SCRIPT
 set -euo pipefail
 # The daemon of this tree too, over the packaged one (the rest of the package stays).
 install -m 755 /tmp/snitchhikerd-ui /usr/bin/snitchhikerd
+# Moved, not copied over: the one that holds the pointer of the session before still runs.
+mv -f /tmp/snitchhiker-e2e-new /tmp/snitchhiker-e2e-ui
 install -m 755 /tmp/snitchhiker-remote-ui /usr/bin/snitchhiker-remote
 install -o root -g snitchhiker-ui -m 2755 /tmp/snitchhiker-ui /usr/bin/snitchhiker-ui
 install -d -o root -g snitchhiker-ui -m 1770 /var/cache/snitchhiker-ui
@@ -106,6 +108,8 @@ runuser -u mallory -- env XDG_RUNTIME_DIR=/run/user/\$uid WLR_BACKENDS=headless 
     sway -c /tmp/sway.conf >/tmp/sway.log 2>&1 &
     while [ ! -S "\$XDG_RUNTIME_DIR/wayland-1" ]; do sleep 0.1; done
     export WAYLAND_DISPLAY=wayland-1
+    # A pointer that stays: a click is lost if it comes before the app has noticed that the session has a pointer.
+    /tmp/snitchhiker-e2e-ui --hold-pointer >/tmp/pointer.log 2>&1 &
     mako >/tmp/mako.log 2>&1 &
     LANG=C.UTF-8 /usr/bin/snitchhiker-ui >/tmp/ui.log 2>&1
   ' </dev/null >/dev/null 2>&1 &
@@ -140,9 +144,18 @@ drag() { session /tmp/snitchhiker-e2e-ui --drag "\$1" "\$2" "\$3" "\$4"; sleep 1
 # The wheel turned down over (x, y): <steps> notches, one every <ms> milliseconds.
 scroll() { session /tmp/snitchhiker-e2e-ui --scroll "\$1" "\$2" "\$3" "\$4"; }
 shot() { session grim - > "/tmp/ui-shots/\$1.png"; }
+# A keyboard that stays from the first text or key on, for the same reason as the pointer. Not from the start: with a
+# keyboard the windows are active, and the answers of the prompt window armed.
+keyboard=
+hold_keyboard() {
+  [ -z "\$keyboard" ] || return 0
+  session wtype -k Shift_L -s 120000 </dev/null >/dev/null 2>&1 &
+  keyboard=\$!
+  sleep 1
+}
 # Each wtype is a new virtual keyboard: keys sent before the compositor took its keymap are lost, hence the pause.
-type_text() { session env LC_ALL=C.UTF-8 wtype -s 300 "\$1"; sleep 0.5; }
-key() { session wtype -s 300 -k "\$1"; sleep 1; }
+type_text() { hold_keyboard; session env LC_ALL=C.UTF-8 wtype -s 300 "\$1"; sleep 0.5; }
+key() { hold_keyboard; session wtype -s 300 -k "\$1"; sleep 1; }
 # The session's warnings (sway offers every client virtual input) dismissed, so pages start where the clicks expect
 # them; where there is no banner, the click lands on the page's title.
 click 1231 42

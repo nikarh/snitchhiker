@@ -8,7 +8,7 @@ use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::wl_pointer::ButtonState;
 use wayland_client::protocol::wl_registry::WlRegistry;
 use wayland_client::protocol::wl_seat::WlSeat;
-use wayland_client::{Connection, Dispatch, QueueHandle};
+use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle};
 use wayland_protocols_wlr::virtual_pointer::v1::client::zwlr_virtual_pointer_manager_v1::ZwlrVirtualPointerManagerV1;
 use wayland_protocols_wlr::virtual_pointer::v1::client::zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1;
 
@@ -74,10 +74,36 @@ fn millis() -> u32 {
     })
 }
 
+/// A pointer of its own in the session, there as long as it isn't destroyed and the program runs.
+fn virtual_pointer() -> Result<(EventQueue<State>, ZwlrVirtualPointerV1), String> {
+    let connection =
+        Connection::connect_to_env().map_err(|e| format!("the Wayland session: {e}"))?;
+    let (globals, queue) = registry_queue_init::<State>(&connection).map_err(|e| e.to_string())?;
+    let handle = queue.handle();
+    let seat: WlSeat = globals
+        .bind(&handle, 1..=7, ())
+        .map_err(|e| format!("wl_seat: {e}"))?;
+    let manager: ZwlrVirtualPointerManagerV1 = globals
+        .bind(&handle, 1..=2, ())
+        .map_err(|e| format!("the virtual pointer protocol: {e}"))?;
+    let pointer = manager.create_virtual_pointer(Some(&seat), &handle, ());
+    Ok((queue, pointer))
+}
+
+/// Keeps a pointer in the session until it ends. A session has a pointer only while there is a device for one, and an
+/// app that hasn't noticed a click's own device by the time of the click never gets it. With one that stays, the app has
+/// taken the session's pointer, and what is clicked while it is busy waits for it.
+pub fn hold() -> Result<(), String> {
+    let (mut queue, _pointer) = virtual_pointer()?;
+    // Ends with the connection.
+    while queue.blocking_dispatch(&mut State).is_ok() {}
+    Ok(())
+}
+
 /// Moves the pointer to (`x`, `y`), and waits a little, as a hand moves.
 fn step(
-    pointer: &wayland_protocols_wlr::virtual_pointer::v1::client::zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1,
-    queue: &mut wayland_client::EventQueue<State>,
+    pointer: &ZwlrVirtualPointerV1,
+    queue: &mut EventQueue<State>,
     state: &mut State,
     x: u32,
     y: u32,
@@ -91,18 +117,7 @@ fn step(
 
 /// Drags with the left button from (`x1`, `y1`) to (`x2`, `y2`), in steps, as a hand would.
 pub fn drag(x1: u32, y1: u32, x2: u32, y2: u32) -> Result<(), String> {
-    let connection =
-        Connection::connect_to_env().map_err(|e| format!("the Wayland session: {e}"))?;
-    let (globals, mut queue) =
-        registry_queue_init::<State>(&connection).map_err(|e| e.to_string())?;
-    let handle = queue.handle();
-    let seat: WlSeat = globals
-        .bind(&handle, 1..=7, ())
-        .map_err(|e| format!("wl_seat: {e}"))?;
-    let manager: ZwlrVirtualPointerManagerV1 = globals
-        .bind(&handle, 1..=2, ())
-        .map_err(|e| format!("the virtual pointer protocol: {e}"))?;
-    let pointer = manager.create_virtual_pointer(Some(&seat), &handle, ());
+    let (mut queue, pointer) = virtual_pointer()?;
     let mut state = State;
     step(&pointer, &mut queue, &mut state, x1, y1)?;
     pointer.button(millis(), BTN_LEFT, ButtonState::Pressed);
@@ -130,18 +145,7 @@ const BTN_RIGHT: u32 = 0x111;
 /// Moves the pointer to (`x`, `y`) of the output and clicks the left button there (the right one with `right`).
 pub fn click(x: u32, y: u32, right: bool) -> Result<(), String> {
     let button = if right { BTN_RIGHT } else { BTN_LEFT };
-    let connection =
-        Connection::connect_to_env().map_err(|e| format!("the Wayland session: {e}"))?;
-    let (globals, mut queue) =
-        registry_queue_init::<State>(&connection).map_err(|e| e.to_string())?;
-    let handle = queue.handle();
-    let seat: WlSeat = globals
-        .bind(&handle, 1..=7, ())
-        .map_err(|e| format!("wl_seat: {e}"))?;
-    let manager: ZwlrVirtualPointerManagerV1 = globals
-        .bind(&handle, 1..=2, ())
-        .map_err(|e| format!("the virtual pointer protocol: {e}"))?;
-    let pointer = manager.create_virtual_pointer(Some(&seat), &handle, ());
+    let (mut queue, pointer) = virtual_pointer()?;
     let mut state = State;
     pointer.motion_absolute(millis(), x, y, WIDTH, HEIGHT);
     pointer.frame();
@@ -162,18 +166,7 @@ pub fn click(x: u32, y: u32, right: bool) -> Result<(), String> {
 /// desktop scenarios scroll, and time how the app keeps up.
 pub fn scroll(x: u32, y: u32, steps: u32, interval_ms: u64) -> Result<(), String> {
     use wayland_client::protocol::wl_pointer::{Axis, AxisSource};
-    let connection =
-        Connection::connect_to_env().map_err(|e| format!("the Wayland session: {e}"))?;
-    let (globals, mut queue) =
-        registry_queue_init::<State>(&connection).map_err(|e| e.to_string())?;
-    let handle = queue.handle();
-    let seat: WlSeat = globals
-        .bind(&handle, 1..=7, ())
-        .map_err(|e| format!("wl_seat: {e}"))?;
-    let manager: ZwlrVirtualPointerManagerV1 = globals
-        .bind(&handle, 1..=2, ())
-        .map_err(|e| format!("the virtual pointer protocol: {e}"))?;
-    let pointer = manager.create_virtual_pointer(Some(&seat), &handle, ());
+    let (mut queue, pointer) = virtual_pointer()?;
     let mut state = State;
     step(&pointer, &mut queue, &mut state, x, y)?;
     for _ in 0..steps {
