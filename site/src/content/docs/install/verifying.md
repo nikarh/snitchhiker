@@ -27,6 +27,10 @@ gh attestation verify oci://ghcr.io/nikarh/snitchhiker-relay:latest -R nikarh/sn
 
 The binaries carry the list of their crates too ([cargo-auditable](https://github.com/rust-secure-code/cargo-auditable)), so `cargo audit bin` and other scanners read it from the binary itself.
 
+## Building the same binaries
+
+The Linux binaries are reproducible: `scripts/build-reproducible.sh` builds those of the commit you check out, in a pinned image with Docker or Podman, and gives the same bytes as the release files. [How to do it](https://github.com/nikarh/snitchhiker/blob/main/docs/releasing.md#reproducing-a-build) is in the repository. Every release is checked that way, on a second machine.
+
 ## Release files
 
 Asset names never change, so `https://github.com/nikarh/snitchhiker/releases/latest/download/<name>` always points at the newest file:

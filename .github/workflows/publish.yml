@@ -78,7 +78,8 @@ jobs:
           echo "commit=$commit" >> "$GITHUB_OUTPUT"
           echo "Publishing $TAG at $commit"
 
-  # One job per architecture, on the oldest supported Ubuntu: the binaries need at least its glibc (2.35).
+  # One job per architecture. The binaries are built in the pinned image of build/Dockerfile, on the oldest supported
+  # Ubuntu (they need at least its glibc, 2.35), so that anyone can build the same ones.
   build:
     name: Build (${{ matrix.arch }})
     needs: gate
@@ -86,9 +87,9 @@ jobs:
       matrix:
         include:
           - arch: x86_64
-            runner: ubuntu-22.04
+            runner: ubuntu-24.04
           - arch: aarch64
-            runner: ubuntu-22.04-arm
+            runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     steps:
@@ -103,32 +104,21 @@ jobs:
       - name: Check the tag matches the version
         if: startsWith(env.TAG, 'v')
         run: test "$TAG" = "v$(sed -n '/^\[workspace.package\]/,/^\[/s/^version *= *"\(.*\)"/\1/p' Cargo.toml)"
-      # The eBPF programs are compiled with clang against the libbpf and kernel UAPI headers; the desktop app links
-      # fontconfig and freetype, and its toolkit wants the Wayland and xkbcommon headers. musl-tools: the static relay.
-      - run: >-
-          sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends clang libbpf-dev linux-libc-dev
-          libfontconfig-dev libfreetype-dev libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev musl-tools
-      # Built without a cache: nobody waits for it, and the caches of CI take the room there is.
-      - run: rustup toolchain install
       - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
         with:
-          install_args: nfpm github:rust-secure-code/cargo-auditable syft
+          install_args: nfpm syft
           cache: false
-      # cargo auditable embeds the list of crates in each binary, for `cargo audit bin` and SBOM scanners.
+      # Built without a cache: nobody waits for it, and the caches of CI take the room there is.
       - name: Build
         env:
           SNITCHHIKER_VERSION_SUFFIX: ${{ inputs.version-suffix }}
         run: |
           set -euo pipefail
-          cargo auditable build --locked --profile dist -p snitchhiker-daemon -p snitchhiker-ui -p snitchhiker-bridge
-          # The relay on its own: iroh's relay server turns on ring features, which would reach the others in one build.
-          cargo auditable build --locked --profile dist -p snitchhiker-relay
-          target/dist/snitchhikerd --version
-          mkdir -p out
-          for bin in snitchhikerd snitchhiker-ui snitchhiker-remote snitchhiker-relay; do
-            grep -q ' \.dep-v0 ' < <(readelf -SW "target/dist/$bin") || { echo "::error::$bin has no list of crates"; exit 1; }
-            cp "target/dist/$bin" "out/$bin-${{ matrix.arch }}-linux-gnu"
-          done
+          scripts/build-reproducible.sh out
+          out/snitchhikerd-${{ matrix.arch }}-linux-gnu --version
+          # Static, for the relay's container image: not a release file of its own.
+          mkdir -p relay
+          mv out/snitchhiker-relay-${{ matrix.arch }}-linux-musl relay/snitchhiker-relay
       # The SBOM of each binary (its crates, from the list cargo auditable embedded), next to it.
       - name: SBOMs
         env:
@@ -143,28 +133,17 @@ jobs:
           done
       - name: Packages
         env:
-          SNITCHHIKER_RELAY: target/dist/snitchhiker-relay
-          SNITCHHIKER_REMOTE: target/dist/snitchhiker-remote
-        run: scripts/package.sh ${{ matrix.arch }} target/dist/snitchhikerd out target/dist/snitchhiker-ui
+          SNITCHHIKER_RELAY: out/snitchhiker-relay-${{ matrix.arch }}-linux-gnu
+          SNITCHHIKER_REMOTE: out/snitchhiker-remote-${{ matrix.arch }}-linux-gnu
+        run: >-
+          scripts/package.sh ${{ matrix.arch }} out/snitchhikerd-${{ matrix.arch }}-linux-gnu out
+          out/snitchhiker-ui-${{ matrix.arch }}-linux-gnu
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dist-linux-${{ matrix.arch }}
           path: out/*
           if-no-files-found: error
           retention-days: 3
-      # The relay again, static (musl), for its container image (FROM scratch).
-      - name: Static relay
-        env:
-          SNITCHHIKER_VERSION_SUFFIX: ${{ inputs.version-suffix }}
-          TARGET: ${{ matrix.arch }}-unknown-linux-musl
-        run: |
-          set -euo pipefail
-          rustup target add "$TARGET"
-          export "CC_${TARGET//-/_}=musl-gcc"
-          cargo auditable build --locked --profile dist --target "$TARGET" -p snitchhiker-relay
-          grep -q ' \.dep-v0 ' < <(readelf -SW "target/$TARGET/dist/snitchhiker-relay")
-          mkdir -p relay
-          cp "target/$TARGET/dist/snitchhiker-relay" relay/
       # On this architecture's runner: it runs read-only with every capability dropped and reports healthy, and
       # scanners see the crates in its binary.
       - name: Check the relay image
@@ -181,6 +160,45 @@ jobs:
           path: relay/snitchhiker-relay
           if-no-files-found: error
           retention-days: 3
+
+  # The binaries built again, on another machine and at another path: a byte that differs fails the run. It doesn't hold
+  # up the release, whose files are built and signed the same either way.
+  reproduce:
+    name: Reproduce the build (${{ matrix.arch }})
+    needs: [gate, build]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.gate.outputs.commit }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist-linux-${{ matrix.arch }}
+          path: published
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: relay-static-${{ matrix.arch }}
+          path: published-relay
+      - name: Build again and compare
+        env:
+          SNITCHHIKER_VERSION_SUFFIX: ${{ inputs.version-suffix }}
+          SNITCHHIKER_BUILD_PATH: /elsewhere/snitchhiker
+        run: |
+          set -euo pipefail
+          mv published-relay/snitchhiker-relay published/snitchhiker-relay-${{ matrix.arch }}-linux-musl
+          scripts/build-reproducible.sh again
+          (cd again && sha256sum *) > SHA256SUMS
+          cd published && sha256sum -c ../SHA256SUMS
 
   # Signed with GitHub's Sigstore identity of this workflow: `gh attestation verify` checks a file was built here.
   # The provenance of the binaries and the packages, and each binary's SBOM.

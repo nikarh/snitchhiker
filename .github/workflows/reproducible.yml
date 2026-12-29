@@ -1,0 +1,39 @@
+name: Reproducible build
+
+# When what the release binaries are built with changes: builds them twice, at different paths, and compares the bytes.
+# Publish does the same with every release and every build of main, on another machine.
+on:
+  pull_request:
+    paths:
+      - build/**
+      - scripts/build-reproducible.sh
+      - rust-toolchain.toml
+      - "**/build.rs"
+      - .github/workflows/reproducible.yml
+  workflow_dispatch:
+
+concurrency:
+  group: reproducible-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Build twice (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: scripts/build-reproducible.sh --verify

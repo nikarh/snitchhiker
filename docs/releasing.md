@@ -13,9 +13,9 @@
 2. Review and merge it. The **Release** workflow tags the merge commit, creates the GitHub release with the notes,
    calls **Publish** and starts **Docs** (`gh workflow run`): what `GITHUB_TOKEN` does starts no workflow by itself.
 3. **Publish** publishes only a tag whose commit is on `main`; every build checks out that commit. It builds the
-   binaries for x86_64 and aarch64 on the oldest supported Ubuntu (so they run with glibc 2.35 or newer) with
-   `cargo auditable`, their SBOMs (`<binary>.spdx.json`, Syft), the packages, the Android app (signed with apksigner),
-   and the relay image; writes `SHA256SUMS` and its GPG signature; uploads everything to the release; pushes the
+   binaries for x86_64 and aarch64, reproducibly (below), on the oldest supported Ubuntu (so they run with glibc 2.35
+   or newer) with `cargo auditable`, their SBOMs (`<binary>.spdx.json`, Syft), the packages, the Android app (signed
+   with apksigner), and the relay image; writes `SHA256SUMS` and its GPG signature; uploads everything to the release; pushes the
    image; attests the provenance of the files and the image and the SBOMs of the binaries and the image; and, for a
    release, publishes the package repositories (below).
 
@@ -76,16 +76,39 @@ gh attestation verify snitchhikerd-x86_64-linux-gnu -R nikarh/snitchhiker --pred
 
 ## Reproducing a build
 
-`scripts/build-reproducible.sh` builds the Linux binaries of the checked-out commit in the image of
-`build/Dockerfile`. That file pins the base image by digest, the Ubuntu packages (including clang and the headers that
-the eBPF programs need) by a date of Ubuntu's snapshot service, and rustup by checksum. `rust-toolchain.toml` pins the
-version of Rust. With `--verify`, the script builds the binaries twice, at different paths, and fails if they differ.
+Anyone can build the released Linux binaries again and get the same bytes, with Docker or Podman, on a machine of the
+same architecture:
 
-The released binaries differ from the ones this script builds: **Publish** builds them separately, with
-`cargo auditable`.
+```sh
+git clone https://github.com/nikarh/snitchhiker && cd snitchhiker
+git checkout vX.Y.Z
+scripts/build-reproducible.sh   # or CONTAINER_RUNTIME=podman scripts/build-reproducible.sh
+cd out/reproducible
+curl -fsSLO https://github.com/nikarh/snitchhiker/releases/download/vX.Y.Z/SHA256SUMS
+sha256sum --check --ignore-missing SHA256SUMS
+```
 
-To update the packages, set `SNAPSHOT` in `build/Dockerfile` to a later date, and update the digest of the base image
-at the same time.
+A build of main has a version of its own: set `SNITCHHIKER_VERSION_SUFFIX` to what `snitchhikerd --version` says after
+`X.Y.Z` (`-dev.205+abc1234`), and check out that commit. `snitchhiker-relay-*-linux-musl` is the binary in the relay's
+container image. The packages contain the same binaries, but aren't reproducible themselves.
+
+`build/build.sh` is the build, and `build/Dockerfile` the image it runs in, which pins what goes into it: the base
+image by digest, the Ubuntu packages (including clang and the headers the eBPF programs need) by a date of Ubuntu's
+snapshot service, rustup and cargo-auditable by checksum. `rust-toolchain.toml` pins the version of Rust, and
+`Cargo.lock` the crates. **Publish** builds the binaries this way, then builds them once more on another machine at
+another path, and fails if they differ. The **Reproducible build** workflow does so for pull requests that change the
+build.
+
+`build/build.sh` only needs to run in that image, whatever starts it. With
+[virtkit](https://github.com/virtkit-dev/virtkit), in a microVM rather than a container:
+
+```sh
+vk run -f build/Dockerfile --context . --net --cpus host --mem 12G -v "$PWD:/src" -- \
+  /src/build/build.sh /src/out/reproducible
+```
+
+To update the Ubuntu packages, set `SNAPSHOT` in `build/Dockerfile` to a later date, and update the digest of the base
+image at the same time.
 
 ## One-time setup
 
