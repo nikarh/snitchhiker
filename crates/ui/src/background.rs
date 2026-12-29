@@ -1,12 +1,13 @@
 //! What stays when the window closes: the nodes (this machine's, and the remote ones paired with this device), the tray
-//! icon, which counts the prompts of all the nodes, and the prompt window. Closing the last window ends the app, unless
-//! there is a tray icon from which the window can be opened again.
+//! icon, which counts the prompts of all the nodes, and the prompt window. Closing the main window ends the app, unless
+//! there is a tray icon from which the window can be opened again. The end of a prompt window doesn't: the app stays to
+//! show the next prompts, even while there is no tray (GNOME removes it while the screen is locked).
 
 use std::collections::HashSet;
 
 use gpui::{
     AppContext as _, Bounds, Context, Entity, SharedString, TitlebarOptions, WeakEntity,
-    WindowBounds, WindowHandle, WindowOptions, px, size,
+    WindowBounds, WindowHandle, WindowId, WindowOptions, px, size,
 };
 use gpui_component::Root;
 
@@ -45,6 +46,8 @@ pub struct Background {
     /// don't open it again; only a new prompt does.
     windowed: HashSet<Key>,
     dismissed: HashSet<Key>,
+    /// The main window was closed without a tray icon to open it again: the app ends with its last window.
+    left: bool,
 }
 
 impl Background {
@@ -59,11 +62,12 @@ impl Background {
             let mut background = Self {
                 nodes: Vec::new(),
                 added: 0,
-                tray: tray.clone(),
+                tray,
                 window: None,
                 prompt_window: None,
                 windowed: HashSet::new(),
                 dismissed: HashSet::new(),
+                left: false,
             };
             background.add("This machine".into(), local, None, cx);
             for remote in Nodes::load().node {
@@ -73,10 +77,16 @@ impl Background {
             }
             background
         });
-        cx.on_window_closed(move |cx, _| {
-            if cx.windows().is_empty() && !tray.registered() {
-                cx.quit();
-            }
+        let this = background.clone();
+        cx.on_window_closed(move |cx, closed| {
+            // A window can be closed while this entity is being updated, and it can't be read until that is over.
+            let this = this.clone();
+            cx.defer(move |cx| {
+                let left = this.update(cx, |this, _| this.closed(closed));
+                if left && cx.windows().is_empty() {
+                    cx.quit();
+                }
+            });
         })
         .detach();
         let this = background.clone();
@@ -94,6 +104,20 @@ impl Background {
         })
         .detach();
         background
+    }
+
+    /// Notes that a window was closed. Returns whether the app is to end once no window is open.
+    fn closed(&mut self, closed: WindowId) -> bool {
+        let tray = self.tray.registered();
+        if self
+            .window
+            .as_ref()
+            .is_some_and(|(window, _)| window.window_id() == closed)
+        {
+            self.window = None;
+            self.left = !tray;
+        }
+        self.left && !tray
     }
 
     fn clicked(this: &Entity<Self>, click: Click, token: Option<Token>, cx: &mut gpui::App) {
@@ -159,7 +183,10 @@ impl Background {
             })
             .ok()?;
         let shell = opened?;
-        this.update(cx, |this, _| this.window = Some((window, shell.clone())));
+        this.update(cx, |this, _| {
+            this.window = Some((window, shell.clone()));
+            this.left = false;
+        });
         Some(shell)
     }
 
