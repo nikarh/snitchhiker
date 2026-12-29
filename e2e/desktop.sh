@@ -184,42 +184,79 @@ else
 fi
 
 # 4b. The tray goes away while the app is only in it, as on GNOME when the screen is locked: the app stays when its prompt
-# window closes. Without a tray, closing the main window still ends it.
+# window closes, and shows the next prompt. Without a tray, closing the main window still ends it.
+#
+# Each step waits until the app is as expected, up to a deadline, and the result has what was seen last.
 SNITCHHIKER_UI_PROMPTS=1 ui "${shots}/tray-gone" '
 pkill -x curl || true
 for id in $(snitchhiker rules | awk "\$1 ~ /^[0-9]+\$/ {print \$1}"); do snitchhiker rules rm "$id" >/dev/null; done
 snitchhiker rules add allow --exe "glob:/usr/lib/systemd/**" --name "systemd" >/dev/null
 answer() { for id in $(snitchhiker prompts | awk "/^prompt [0-9]+:/ {sub(\":\", \"\", \$2); print \$2}"); do snitchhiker prompts answer "$id" deny --duration once >/dev/null 2>&1 || true; done; }
-windows() { session env SWAYSOCK="$(ls /run/user/$uid/sway-ipc.*.sock | tail -1)" swaymsg "$@"; }
+windows() { session env SWAYSOCK="/run/user/$uid/sway-ipc.$uid.$(pgrep -n -u mallory -x sway).sock" swaymsg "$@"; }
 count() { windows -t get_tree | grep -c "\"app_id\": \"$1\"" || true; }
-app() { pgrep -u mallory -f ^/usr/bin/snitchhiker-ui >/dev/null && echo runs || echo ended; }
+# The first process of the app: it is to run until its window is closed at the end.
+pid=$(pgrep -o -u mallory -f ^/usr/bin/snitchhiker-ui || true)
+state() {
+  local app=ended prompts
+  if kill -0 "$pid" 2>/dev/null; then app=runs; elif pgrep -u mallory -f ^/usr/bin/snitchhiker-ui >/dev/null; then app=replaced; fi
+  prompts=$(snitchhiker prompts 2>&1 | grep -v "^ " | tr "\n" ";") || true
+  echo "$app, windows $(count snitchhiker), prompt windows $(count snitchhiker-prompt), waiting: ${prompts:-none}"
+}
+# until_true <command>: runs it until it succeeds, 60 seconds at most.
+until_true() { local end=$((SECONDS + 60)); until "$@"; do [ $SECONDS -lt $end ] || return 0; sleep 0.2; done; }
+# expect <step> <state> <command>: runs the command until the state begins as given (a pattern), 60 seconds at most, and
+# notes the last state seen.
+expect() {
+  local step=$1 want=$2 end=$((SECONDS + 60)) now
+  shift 2
+  while :; do
+    "$@"
+    now=$(state)
+    case "$now" in $want*) break ;; esac
+    [ $SECONDS -lt $end ] || break
+    sleep 0.2
+  done
+  echo "$step: $now" >> /tmp/desktop-result.txt
+}
+# A connection that is asked about, and the end of all of them. The program ends before its prompt is answered: "once"
+# decides the packets held, and a program still connecting sends its SYN again, which opens a new prompt and its window.
+ask() { runuser -u mallory -- curl -s -m 300 "http://198.51.100.11:$1" >/dev/null 2>&1 & }
+drop() { pkill -x curl || true; answer; }
+close() { windows "[app_id=\"^snitchhiker$\"] kill" >/dev/null || true; drop; }
 bus=$(cat /run/user/$uid/bus-address)
-rm -f /tmp/tray.log && install -m 666 /dev/null /tmp/tray.log
+rm -f /tmp/tray.log /tmp/signals.log && install -m 666 /dev/null /tmp/tray.log
+expect "at first" "runs, windows 1" true
+runuser -u mallory -- busctl --address="$bus" monitor --match "type=method_call,member=RegisterStatusNotifierItem" \
+  --match "type=signal,member=NewStatus" </dev/null >/tmp/signals.log 2>&1 &
+until_true grep -q Monitoring /tmp/signals.log
 runuser -u mallory -- env DBUS_SESSION_BUS_ADDRESS=$bus /tmp/snitchhiker-e2e-ui --tray /tmp/tray.log </dev/null >/dev/null 2>&1 &
-sleep 2
-answer
-windows "[app_id=\"^snitchhiker$\"] kill" >/dev/null
-sleep 1
-echo "in the tray: $(app), windows $(count snitchhiker)" > /tmp/desktop-result.txt
-runuser -u mallory -- curl -s -m 20 http://198.51.100.11:8443 >/dev/null 2>&1 &
-sleep 2
-echo "asked: prompt windows $(count snitchhiker-prompt)" >> /tmp/desktop-result.txt
+until_true test -s /tmp/tray.log
+# The app tells its tray of a prompt only once it is done registering: from then on it knows that it has a tray.
+ask 8441
+until_true awk "/Member=RegisterStatusNotifierItem/ {asked = 1} /Member=NewStatus/ {told = asked} END {exit !told}" /tmp/signals.log
+expect "with a tray" "runs, windows 1, prompt windows 1" true
+expect "answered" "runs, windows 1, prompt windows 0, waiting: none" drop
+expect "in the tray" "runs, windows 0, prompt windows 0" close
+ask 8442
+expect "asked" "runs, windows 0, prompt windows 1" true
 pkill -f "snitchhiker-e2e-ui --tray" || true
-sleep 1
-answer
-sleep 2
-echo "tray gone: $(app), prompt windows $(count snitchhiker-prompt)" >> /tmp/desktop-result.txt
+expect "tray gone" "runs, windows 0, prompt windows 0, waiting: none" drop
+ask 8443
+expect "asked again" "runs, windows 0, prompt windows 1" true
+expect "answered again" "runs, windows 0, prompt windows 0, waiting: none" drop
 runuser -u mallory -- env XDG_RUNTIME_DIR=/run/user/$uid WAYLAND_DISPLAY=wayland-1 DBUS_SESSION_BUS_ADDRESS=$bus /usr/bin/snitchhiker-ui </dev/null >/dev/null 2>&1 &
-sleep 4
-echo "started again: windows $(count snitchhiker)" >> /tmp/desktop-result.txt
-answer
-windows "[app_id=\"^snitchhiker$\"] kill" >/dev/null
-sleep 2
-echo "window closed: $(app)" >> /tmp/desktop-result.txt' "${ask}" >/dev/null 2>&1
+# The running app shows its window. If that takes it longer than the new process waits, the new one opens a window too,
+# maybe only after the first was closed: whatever windows there are are closed until no process is left.
+expect "started again" "runs, windows [1-9]" true
+expect "window closed" "ended, windows 0, prompt windows 0" close
+pkill -f "busctl .*monitor" || true' "${ask}" >/dev/null 2>&1
 out=$(result)
-if grep -q 'in the tray: runs, windows 0' <<<"${out}" && grep -q 'asked: prompt windows 1' <<<"${out}" \
-  && grep -q 'tray gone: runs, prompt windows 0' <<<"${out}" && grep -q 'started again: windows 1' <<<"${out}" \
-  && grep -q 'window closed: ended' <<<"${out}"; then
+if grep -q '^in the tray: runs, windows 0, prompt windows 0' <<<"${out}" \
+  && grep -q '^asked: runs, windows 0, prompt windows 1' <<<"${out}" \
+  && grep -q '^tray gone: runs, windows 0, prompt windows 0' <<<"${out}" \
+  && grep -q '^asked again: runs, windows 0, prompt windows 1' <<<"${out}" \
+  && grep -q '^started again: runs, windows [1-9]' <<<"${out}" \
+  && grep -q '^window closed: ended, windows 0, prompt windows 0' <<<"${out}"; then
   pass the-app-outlives-its-tray
 else
   fail the-app-outlives-its-tray "the app ended with its prompt window, or stayed without a window or a tray" "${out}"
