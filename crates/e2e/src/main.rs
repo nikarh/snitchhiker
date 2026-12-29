@@ -577,6 +577,16 @@ fn helper(args: &[String]) -> Option<ExitCode> {
     }
 }
 
+/// Which share of the scenarios to run, and of how many: `1/3`, or all of them for an empty text.
+fn share(text: &str) -> Option<(usize, usize)> {
+    if text.is_empty() {
+        return Some((1, 1));
+    }
+    let (share, shares) = text.split_once('/')?;
+    let (share, shares) = (share.parse().ok()?, shares.parse().ok()?);
+    (1..=shares).contains(&share).then_some((share, shares))
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
     if let (Some("--protocol-client"), Some(socket)) =
@@ -625,9 +635,20 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
     let filter = std::env::args().nth(1).unwrap_or_default();
+    let Some((share, shares)) = share(&std::env::var("SNITCHHIKER_E2E_SHARE").unwrap_or_default())
+    else {
+        let _ = writeln!(out, "SNITCHHIKER_E2E_SHARE is a share of all, such as 1/3");
+        return ExitCode::FAILURE;
+    };
     let mut failed = 0_u32;
     let mut ran = 0_u32;
-    for (name, scenario) in SCENARIOS.iter().filter(|(name, _)| name.contains(&filter)) {
+    // Every so many of them, rather than a stretch: those that take long are next to each other.
+    for (name, scenario) in SCENARIOS
+        .iter()
+        .filter(|(name, _)| name.contains(&filter))
+        .skip(share - 1)
+        .step_by(shares)
+    {
         ran += 1;
         let start = Instant::now();
         let result = scenario();
@@ -651,5 +672,20 @@ fn main() -> ExitCode {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::share;
+
+    #[test]
+    fn a_share_is_one_of_all() {
+        assert_eq!(share(""), Some((1, 1)));
+        assert_eq!(share("1/3"), Some((1, 3)));
+        assert_eq!(share("3/3"), Some((3, 3)));
+        for wrong in ["0/3", "4/3", "1/0", "1", "/", "a/b"] {
+            assert_eq!(share(wrong), None, "{wrong}");
+        }
     }
 }

@@ -4,12 +4,15 @@
 #
 #   e2e/run.sh [filter]      run the scenarios whose name contains filter (all by default)
 #
+# SNITCHHIKER_E2E_SHARE=1/3 runs the first of three shares of them, for several machines to share the work.
+#
 # KEEP_VM=1 leaves the VM running afterwards (for e2e/vm.sh node ssh); otherwise it is stopped and its disk thrown
 # away.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 profile=${SNITCHHIKER_E2E_PROFILE:-dev}
+share=${SNITCHHIKER_E2E_SHARE:-}
 e2e/vm.sh node start &
 boot=$!
 cargo build --locked --profile "${profile}" -p snitchhiker-daemon -p snitchhiker-bridge -p snitchhiker-e2e -p snitchhiker-relay
@@ -80,13 +83,14 @@ e2e/vm.sh node ssh 'sudo install -m 755 /tmp/snitchhiker-relay /usr/local/bin/'
 
 status=0
 if [[ ${1:-} != boot* ]]; then
-  e2e/vm.sh node ssh sudo snitchhiker-e2e "${1:-}" || status=$?
+  e2e/vm.sh node ssh sudo "SNITCHHIKER_E2E_SHARE=${share}" snitchhiker-e2e "${1:-}" || status=$?
 fi
 
 # Boot ordering, outside the runner (a reboot would end it): the packaged service, enabled, is up and its table in
-# place before the network is, so nothing gets out undecided at boot.
-if [[ -z ${1:-} || boot/daemon-is-up-before-the-network == *"${1}"* ]]; then
-  e2e/vm.sh node ssh 'sudo systemctl enable snitchhikerd >/dev/null 2>&1; sudo systemctl reboot' || true
+# place before the network is, so nothing gets out undecided at boot. Only the start matters: the VM goes down at once,
+# without waiting for whatever the scenarios left running to stop. It is in the first share.
+if [[ ${share:-1/} == 1/* && ( -z ${1:-} || boot/daemon-is-up-before-the-network == *"${1}"* ) ]]; then
+  e2e/vm.sh node ssh 'sudo systemctl enable snitchhikerd >/dev/null 2>&1; sync; sudo systemctl reboot --force' || true
   sleep 5
   for _ in $(seq 1 90); do
     e2e/vm.sh node ssh true >/dev/null 2>&1 && break
