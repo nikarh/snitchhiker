@@ -73,11 +73,15 @@
 </tr>
 <tr>
 <td>Something removed an nftables table</td>
-<td>Another tool deleted the daemon’s table or the <a href="/snitchhiker/main/guides/system-firewall/">system firewall</a>’s (a <code dir="auto">nft flush ruleset</code>, typically). The table is put back at once.</td>
+<td>Another tool deleted the daemon’s table or the <a href="/snitchhiker/main/guides/system-firewall/">system firewall</a>’s (a <code dir="auto">nft flush ruleset</code>, typically). The table is put back at once. Only a deleted table is noticed, not rules changed or flushed inside it.</td>
 </tr>
 <tr>
 <td>The kernel dropped packets waiting for a decision</td>
 <td>The daemon’s queues overflowed: new connections were refused while that lasted.</td>
+</tr>
+<tr>
+<td>The kernel dropped DNS answers</td>
+<td>The queue names are learned from overflowed: names may be missing until programs ask again.</td>
 </tr>
 <tr>
 <td>Deciding inside a network namespace was interrupted, or fails</td>

@@ -739,210 +739,210 @@
 <a href=#739 id=739 data-nosnippet>739</a>    }
 <a href=#740 id=740 data-nosnippet>740</a>}
 <a href=#741 id=741 data-nosnippet>741</a>
-<a href=#742 id=742 data-nosnippet>742</a><span class="attr">#[cfg(test)]
-<a href=#743 id=743 data-nosnippet>743</a></span><span class="kw">mod </span>tests {
-<a href=#744 id=744 data-nosnippet>744</a>    <span class="kw">use super</span>::<span class="kw-2">*</span>;
-<a href=#745 id=745 data-nosnippet>745</a>    <span class="kw">use </span><span class="kw">crate</span>::netlink::{NFGENMSG_LEN, attributes, messages};
-<a href=#746 id=746 data-nosnippet>746</a>
-<a href=#747 id=747 data-nosnippet>747</a>    <span class="kw">fn </span>kinds(writer: <span class="kw-2">&amp;</span>Writer) -&gt; Vec&lt;(u16, u32)&gt; {
-<a href=#748 id=748 data-nosnippet>748</a>        messages(writer.bytes())
-<a href=#749 id=749 data-nosnippet>749</a>            .map(|message| (message.kind, message.sequence))
-<a href=#750 id=750 data-nosnippet>750</a>            .collect()
-<a href=#751 id=751 data-nosnippet>751</a>    }
-<a href=#752 id=752 data-nosnippet>752</a>
-<a href=#753 id=753 data-nosnippet>753</a>    <span class="attr">#[test]
-<a href=#754 id=754 data-nosnippet>754</a>    </span><span class="kw">fn </span>install_replaces_the_table_in_one_batch() {
-<a href=#755 id=755 data-nosnippet>755</a>        <span class="kw">let </span><span class="kw-2">mut </span>writer = Writer::new();
-<a href=#756 id=756 data-nosnippet>756</a>        <span class="kw">let </span>batch = encode_install(<span class="kw-2">&amp;mut </span>writer, <span class="kw-2">&amp;</span>Table::default(), <span class="number">100</span>);
-<a href=#757 id=757 data-nosnippet>757</a>        <span class="kw">let </span>nft = |kind: u16| (NFNL_SUBSYS_NFTABLES &lt;&lt; <span class="number">8</span>) | kind;
-<a href=#758 id=758 data-nosnippet>758</a>        <span class="macro">assert_eq!</span>(
-<a href=#759 id=759 data-nosnippet>759</a>            kinds(<span class="kw-2">&amp;</span>writer),
-<a href=#760 id=760 data-nosnippet>760</a>            <span class="macro">vec!</span>[
-<a href=#761 id=761 data-nosnippet>761</a>                (NFNL_MSG_BATCH_BEGIN, <span class="number">100</span>),
-<a href=#762 id=762 data-nosnippet>762</a>                (nft(NFT_MSG_NEWTABLE), <span class="number">101</span>),
-<a href=#763 id=763 data-nosnippet>763</a>                (nft(NFT_MSG_DELTABLE), <span class="number">102</span>),
-<a href=#764 id=764 data-nosnippet>764</a>                (nft(NFT_MSG_NEWTABLE), <span class="number">103</span>),
-<a href=#765 id=765 data-nosnippet>765</a>                (nft(NFT_MSG_NEWCHAIN), <span class="number">104</span>),
-<a href=#766 id=766 data-nosnippet>766</a>                (nft(NFT_MSG_NEWRULE), <span class="number">105</span>),
-<a href=#767 id=767 data-nosnippet>767</a>                <span class="comment">// The packets of connections waiting for their names.
-<a href=#768 id=768 data-nosnippet>768</a>                </span>(nft(NFT_MSG_NEWRULE), <span class="number">106</span>),
-<a href=#769 id=769 data-nosnippet>769</a>                (nft(NFT_MSG_NEWRULE), <span class="number">107</span>),
-<a href=#770 id=770 data-nosnippet>770</a>                (nft(NFT_MSG_NEWRULE), <span class="number">108</span>),
-<a href=#771 id=771 data-nosnippet>771</a>                (NFNL_MSG_BATCH_END, <span class="number">109</span>),
-<a href=#772 id=772 data-nosnippet>772</a>            ]
-<a href=#773 id=773 data-nosnippet>773</a>        );
-<a href=#774 id=774 data-nosnippet>774</a>        <span class="macro">assert_eq!</span>(
-<a href=#775 id=775 data-nosnippet>775</a>            batch,
-<a href=#776 id=776 data-nosnippet>776</a>            Batch {
-<a href=#777 id=777 data-nosnippet>777</a>                first: <span class="number">101</span>,
-<a href=#778 id=778 data-nosnippet>778</a>                last: <span class="number">108</span>,
-<a href=#779 id=779 data-nosnippet>779</a>                next: <span class="number">110
-<a href=#780 id=780 data-nosnippet>780</a>            </span>}
-<a href=#781 id=781 data-nosnippet>781</a>        );
-<a href=#782 id=782 data-nosnippet>782</a>    }
-<a href=#783 id=783 data-nosnippet>783</a>
-<a href=#784 id=784 data-nosnippet>784</a>    <span class="attr">#[test]
-<a href=#785 id=785 data-nosnippet>785</a>    </span><span class="kw">fn </span>rules_name_their_table_and_chain() {
-<a href=#786 id=786 data-nosnippet>786</a>        <span class="kw">let </span><span class="kw-2">mut </span>writer = Writer::new();
-<a href=#787 id=787 data-nosnippet>787</a>        encode_install(<span class="kw-2">&amp;mut </span>writer, <span class="kw-2">&amp;</span>Table::default(), <span class="number">0</span>);
-<a href=#788 id=788 data-nosnippet>788</a>        <span class="kw">let </span>rule = messages(writer.bytes())
-<a href=#789 id=789 data-nosnippet>789</a>            .find(|m| m.kind == (NFNL_SUBSYS_NFTABLES &lt;&lt; <span class="number">8</span>) | NFT_MSG_NEWRULE)
-<a href=#790 id=790 data-nosnippet>790</a>            .unwrap();
-<a href=#791 id=791 data-nosnippet>791</a>        <span class="kw">let </span>attrs: Vec&lt;<span class="kw">_</span>&gt; = attributes(<span class="kw-2">&amp;</span>rule.body[NFGENMSG_LEN..]).collect();
-<a href=#792 id=792 data-nosnippet>792</a>        <span class="macro">assert_eq!</span>(attrs[<span class="number">0</span>], (NFTA_RULE_TABLE, <span class="kw-2">&amp;</span><span class="string">b"snitchhiker\0"</span>[..]));
-<a href=#793 id=793 data-nosnippet>793</a>        <span class="macro">assert_eq!</span>(attrs[<span class="number">1</span>], (NFTA_RULE_CHAIN, <span class="kw-2">&amp;</span><span class="string">b"output\0"</span>[..]));
-<a href=#794 id=794 data-nosnippet>794</a>        <span class="kw">let </span>names: Vec&lt;<span class="kw">_</span>&gt; = attributes(attrs[<span class="number">2</span>].<span class="number">1</span>)
-<a href=#795 id=795 data-nosnippet>795</a>            .map(|(<span class="kw">_</span>, expression)| attributes(expression).next().unwrap().<span class="number">1</span>)
-<a href=#796 id=796 data-nosnippet>796</a>            .collect();
-<a href=#797 id=797 data-nosnippet>797</a>        <span class="macro">assert_eq!</span>(
-<a href=#798 id=798 data-nosnippet>798</a>            names,
-<a href=#799 id=799 data-nosnippet>799</a>            <span class="macro">vec!</span>[<span class="kw-2">&amp;</span><span class="string">b"meta\0"</span>[..], <span class="string">b"bitwise\0"</span>, <span class="string">b"cmp\0"</span>, <span class="string">b"immediate\0"</span>]
-<a href=#800 id=800 data-nosnippet>800</a>        );
-<a href=#801 id=801 data-nosnippet>801</a>    }
-<a href=#802 id=802 data-nosnippet>802</a>
-<a href=#803 id=803 data-nosnippet>803</a>    <span class="attr">#[test]
-<a href=#804 id=804 data-nosnippet>804</a>    </span><span class="kw">fn </span>the_system_table_has_three_chains_and_a_rule_each() {
-<a href=#805 id=805 data-nosnippet>805</a>        <span class="kw">let </span><span class="kw-2">mut </span>writer = Writer::new();
-<a href=#806 id=806 data-nosnippet>806</a>        <span class="kw">let </span>rule = |chain, target| SystemRule {
-<a href=#807 id=807 data-nosnippet>807</a>            chain,
-<a href=#808 id=808 data-nosnippet>808</a>            protocol: <span class="prelude-val">Some</span>(IPPROTO_TCP),
-<a href=#809 id=809 data-nosnippet>809</a>            source: <span class="prelude-val">Some</span>(Prefix {
-<a href=#810 id=810 data-nosnippet>810</a>                address: <span class="macro">vec!</span>[<span class="number">10</span>, <span class="number">1</span>, <span class="number">2</span>, <span class="number">3</span>],
-<a href=#811 id=811 data-nosnippet>811</a>                length: <span class="number">8</span>,
-<a href=#812 id=812 data-nosnippet>812</a>            }),
-<a href=#813 id=813 data-nosnippet>813</a>            destination: <span class="prelude-val">None</span>,
-<a href=#814 id=814 data-nosnippet>814</a>            source_ports: <span class="prelude-val">None</span>,
-<a href=#815 id=815 data-nosnippet>815</a>            destination_ports: <span class="prelude-val">Some</span>((<span class="number">8000</span>, <span class="number">8999</span>)),
-<a href=#816 id=816 data-nosnippet>816</a>            in_interface: <span class="prelude-val">Some</span>(Interface {
-<a href=#817 id=817 data-nosnippet>817</a>                name: <span class="string">"eth"</span>.to_owned(),
-<a href=#818 id=818 data-nosnippet>818</a>                prefix: <span class="bool-val">true</span>,
-<a href=#819 id=819 data-nosnippet>819</a>            }),
-<a href=#820 id=820 data-nosnippet>820</a>            out_interface: <span class="prelude-val">None</span>,
-<a href=#821 id=821 data-nosnippet>821</a>            ct_state: <span class="number">0</span>,
-<a href=#822 id=822 data-nosnippet>822</a>            icmp_type: <span class="prelude-val">None</span>,
-<a href=#823 id=823 data-nosnippet>823</a>            target,
-<a href=#824 id=824 data-nosnippet>824</a>        };
-<a href=#825 id=825 data-nosnippet>825</a>        <span class="kw">let </span>table = SystemTable {
-<a href=#826 id=826 data-nosnippet>826</a>            name: <span class="string">"snitchhiker_system"</span>.to_owned(),
-<a href=#827 id=827 data-nosnippet>827</a>            input_drop: <span class="bool-val">true</span>,
-<a href=#828 id=828 data-nosnippet>828</a>            forward_drop: <span class="bool-val">false</span>,
-<a href=#829 id=829 data-nosnippet>829</a>            rules: <span class="macro">vec!</span>[
-<a href=#830 id=830 data-nosnippet>830</a>                rule(SystemChain::Input, SystemTarget::Reject),
-<a href=#831 id=831 data-nosnippet>831</a>                rule(SystemChain::Output, SystemTarget::Log(<span class="string">"x "</span>.to_owned())),
-<a href=#832 id=832 data-nosnippet>832</a>            ],
-<a href=#833 id=833 data-nosnippet>833</a>        };
-<a href=#834 id=834 data-nosnippet>834</a>        <span class="kw">let </span>batch = encode_system(<span class="kw-2">&amp;mut </span>writer, <span class="kw-2">&amp;</span>table, <span class="number">0</span>);
-<a href=#835 id=835 data-nosnippet>835</a>        <span class="macro">assert_eq!</span>(kinds(<span class="kw-2">&amp;</span>writer).len(), <span class="number">1 </span>+ <span class="number">3 </span>+ <span class="number">3 </span>+ <span class="number">2 </span>+ <span class="number">1</span>);
-<a href=#836 id=836 data-nosnippet>836</a>        <span class="macro">assert_eq!</span>((batch.first, batch.last), (<span class="number">1</span>, <span class="number">8</span>));
-<a href=#837 id=837 data-nosnippet>837</a>        <span class="kw">let </span>rule = messages(writer.bytes())
-<a href=#838 id=838 data-nosnippet>838</a>            .find(|m| m.kind == (NFNL_SUBSYS_NFTABLES &lt;&lt; <span class="number">8</span>) | NFT_MSG_NEWRULE)
-<a href=#839 id=839 data-nosnippet>839</a>            .unwrap();
-<a href=#840 id=840 data-nosnippet>840</a>        <span class="kw">let </span>attrs: Vec&lt;<span class="kw">_</span>&gt; = attributes(<span class="kw-2">&amp;</span>rule.body[NFGENMSG_LEN..]).collect();
-<a href=#841 id=841 data-nosnippet>841</a>        <span class="kw">let </span>names: Vec&lt;<span class="kw">_</span>&gt; = attributes(attrs[<span class="number">2</span>].<span class="number">1</span>)
-<a href=#842 id=842 data-nosnippet>842</a>            .map(|(<span class="kw">_</span>, expression)| attributes(expression).next().unwrap().<span class="number">1</span>)
-<a href=#843 id=843 data-nosnippet>843</a>            .collect();
-<a href=#844 id=844 data-nosnippet>844</a>        <span class="comment">// Family, interface prefix, network, protocol, a port range, reject.
-<a href=#845 id=845 data-nosnippet>845</a>        </span><span class="macro">assert_eq!</span>(
-<a href=#846 id=846 data-nosnippet>846</a>            names,
-<a href=#847 id=847 data-nosnippet>847</a>            <span class="macro">vec!</span>[
-<a href=#848 id=848 data-nosnippet>848</a>                <span class="kw-2">&amp;</span><span class="string">b"meta\0"</span>[..],
-<a href=#849 id=849 data-nosnippet>849</a>                <span class="string">b"cmp\0"</span>,
-<a href=#850 id=850 data-nosnippet>850</a>                <span class="string">b"meta\0"</span>,
-<a href=#851 id=851 data-nosnippet>851</a>                <span class="string">b"cmp\0"</span>,
-<a href=#852 id=852 data-nosnippet>852</a>                <span class="string">b"payload\0"</span>,
-<a href=#853 id=853 data-nosnippet>853</a>                <span class="string">b"bitwise\0"</span>,
-<a href=#854 id=854 data-nosnippet>854</a>                <span class="string">b"cmp\0"</span>,
-<a href=#855 id=855 data-nosnippet>855</a>                <span class="string">b"meta\0"</span>,
-<a href=#856 id=856 data-nosnippet>856</a>                <span class="string">b"cmp\0"</span>,
-<a href=#857 id=857 data-nosnippet>857</a>                <span class="string">b"payload\0"</span>,
-<a href=#858 id=858 data-nosnippet>858</a>                <span class="string">b"cmp\0"</span>,
-<a href=#859 id=859 data-nosnippet>859</a>                <span class="string">b"cmp\0"</span>,
-<a href=#860 id=860 data-nosnippet>860</a>                <span class="string">b"reject\0"</span>,
-<a href=#861 id=861 data-nosnippet>861</a>            ]
-<a href=#862 id=862 data-nosnippet>862</a>        );
-<a href=#863 id=863 data-nosnippet>863</a>    }
-<a href=#864 id=864 data-nosnippet>864</a>
-<a href=#865 id=865 data-nosnippet>865</a>    <span class="attr">#[test]
-<a href=#866 id=866 data-nosnippet>866</a>    </span><span class="kw">fn </span>prefixes_mask_their_address() {
-<a href=#867 id=867 data-nosnippet>867</a>        <span class="kw">let </span>prefix = Prefix {
-<a href=#868 id=868 data-nosnippet>868</a>            address: <span class="macro">vec!</span>[<span class="number">10</span>, <span class="number">1</span>, <span class="number">2</span>, <span class="number">3</span>],
-<a href=#869 id=869 data-nosnippet>869</a>            length: <span class="number">12</span>,
-<a href=#870 id=870 data-nosnippet>870</a>        };
-<a href=#871 id=871 data-nosnippet>871</a>        <span class="macro">assert_eq!</span>(prefix.masked(), (<span class="macro">vec!</span>[<span class="number">255</span>, <span class="number">240</span>, <span class="number">0</span>, <span class="number">0</span>], <span class="macro">vec!</span>[<span class="number">10</span>, <span class="number">0</span>, <span class="number">0</span>, <span class="number">0</span>]));
-<a href=#872 id=872 data-nosnippet>872</a>    }
-<a href=#873 id=873 data-nosnippet>873</a>
-<a href=#874 id=874 data-nosnippet>874</a>    <span class="attr">#[test]
-<a href=#875 id=875 data-nosnippet>875</a>    </span><span class="kw">fn </span>remove_never_fails_on_a_missing_table() {
-<a href=#876 id=876 data-nosnippet>876</a>        <span class="kw">let </span><span class="kw-2">mut </span>writer = Writer::new();
-<a href=#877 id=877 data-nosnippet>877</a>        <span class="kw">let </span>batch = encode_remove(<span class="kw-2">&amp;mut </span>writer, <span class="string">"snitchhiker"</span>, <span class="number">5</span>);
-<a href=#878 id=878 data-nosnippet>878</a>        <span class="macro">assert_eq!</span>(kinds(<span class="kw-2">&amp;</span>writer).len(), <span class="number">4</span>);
-<a href=#879 id=879 data-nosnippet>879</a>        <span class="macro">assert_eq!</span>((batch.first, batch.last), (<span class="number">6</span>, <span class="number">7</span>));
-<a href=#880 id=880 data-nosnippet>880</a>    }
-<a href=#881 id=881 data-nosnippet>881</a>}
-<a href=#882 id=882 data-nosnippet>882</a>
-<a href=#883 id=883 data-nosnippet>883</a><span class="doccomment">/// The nftables changes of the namespace it was opened in, as the kernel announces them (the `NFNLGRP_NFTABLES`
-<a href=#884 id=884 data-nosnippet>884</a>/// multicast group): for noticing at once that a table was deleted, without asking again and again.
-<a href=#885 id=885 data-nosnippet>885</a></span><span class="attr">#[derive(Debug)]
-<a href=#886 id=886 data-nosnippet>886</a></span><span class="kw">pub struct </span>Monitor {
-<a href=#887 id=887 data-nosnippet>887</a>    socket: netlink_sys::Socket,
-<a href=#888 id=888 data-nosnippet>888</a>    receive: Vec&lt;u8&gt;,
-<a href=#889 id=889 data-nosnippet>889</a>}
-<a href=#890 id=890 data-nosnippet>890</a>
-<a href=#891 id=891 data-nosnippet>891</a><span class="kw">const </span>NFNLGRP_NFTABLES: u32 = <span class="number">7</span>;
-<a href=#892 id=892 data-nosnippet>892</a>
-<a href=#893 id=893 data-nosnippet>893</a><span class="kw">impl </span>Monitor {
-<a href=#894 id=894 data-nosnippet>894</a>    <span class="kw">pub fn </span>open() -&gt; std::io::Result&lt;<span class="self">Self</span>&gt; {
-<a href=#895 id=895 data-nosnippet>895</a>        <span class="kw">let </span><span class="kw-2">mut </span>socket = netlink_sys::Socket::new(netlink_sys::protocols::NETLINK_NETFILTER)<span class="question-mark">?</span>;
-<a href=#896 id=896 data-nosnippet>896</a>        socket.bind_auto()<span class="question-mark">?</span>;
-<a href=#897 id=897 data-nosnippet>897</a>        socket.add_membership(NFNLGRP_NFTABLES)<span class="question-mark">?</span>;
-<a href=#898 id=898 data-nosnippet>898</a>        <span class="prelude-val">Ok</span>(<span class="self">Self </span>{
-<a href=#899 id=899 data-nosnippet>899</a>            socket,
-<a href=#900 id=900 data-nosnippet>900</a>            receive: Vec::with_capacity(<span class="number">1 </span>&lt;&lt; <span class="number">16</span>),
-<a href=#901 id=901 data-nosnippet>901</a>        })
-<a href=#902 id=902 data-nosnippet>902</a>    }
-<a href=#903 id=903 data-nosnippet>903</a>
-<a href=#904 id=904 data-nosnippet>904</a>    <span class="doccomment">/// Reads what the kernel announced; whether any of the tables `names` was deleted, or may have been.
-<a href=#905 id=905 data-nosnippet>905</a>    </span><span class="kw">pub fn </span>deleted_any(<span class="kw-2">&amp;mut </span><span class="self">self</span>, names: <span class="kw-2">&amp;</span>[<span class="kw-2">&amp;</span>str]) -&gt; std::io::Result&lt;bool&gt; {
-<a href=#906 id=906 data-nosnippet>906</a>        <span class="prelude-val">Ok</span>(<span class="self">self</span>.deletions(names)<span class="question-mark">? </span>!= <span class="prelude-val">Some</span>(<span class="number">0</span>))
-<a href=#907 id=907 data-nosnippet>907</a>    }
-<a href=#908 id=908 data-nosnippet>908</a>
-<a href=#909 id=909 data-nosnippet>909</a>    <span class="doccomment">/// Reads what the kernel announced: how many deletions of the `inet` tables `names`. None when announcements were lost,
-<a href=#910 id=910 data-nosnippet>910</a>    /// the receive buffer having overflowed.
-<a href=#911 id=911 data-nosnippet>911</a>    </span><span class="kw">pub fn </span>deletions(<span class="kw-2">&amp;mut </span><span class="self">self</span>, names: <span class="kw-2">&amp;</span>[<span class="kw-2">&amp;</span>str]) -&gt; std::io::Result&lt;<span class="prelude-ty">Option</span>&lt;usize&gt;&gt; {
-<a href=#912 id=912 data-nosnippet>912</a>        <span class="self">self</span>.receive.clear();
-<a href=#913 id=913 data-nosnippet>913</a>        <span class="kw">match </span><span class="self">self</span>.socket.recv(<span class="kw-2">&amp;mut </span><span class="self">self</span>.receive, <span class="number">0</span>) {
-<a href=#914 id=914 data-nosnippet>914</a>            <span class="prelude-val">Err</span>(error) <span class="kw">if </span>error.raw_os_error() == <span class="prelude-val">Some</span>(ENOBUFS) =&gt; {
-<a href=#915 id=915 data-nosnippet>915</a>                <span class="comment">// This socket would lose more, without another error, until its buffer is empty. A new one gets
-<a href=#916 id=916 data-nosnippet>916</a>                // whatever is announced from here on.
-<a href=#917 id=917 data-nosnippet>917</a>                </span><span class="kw-2">*</span><span class="self">self </span>= <span class="self">Self</span>::open()<span class="question-mark">?</span>;
-<a href=#918 id=918 data-nosnippet>918</a>                <span class="kw">return </span><span class="prelude-val">Ok</span>(<span class="prelude-val">None</span>);
-<a href=#919 id=919 data-nosnippet>919</a>            }
-<a href=#920 id=920 data-nosnippet>920</a>            received =&gt; received<span class="question-mark">?</span>,
-<a href=#921 id=921 data-nosnippet>921</a>        };
-<a href=#922 id=922 data-nosnippet>922</a>        <span class="kw">let </span><span class="kw-2">mut </span>deleted: usize = <span class="number">0</span>;
-<a href=#923 id=923 data-nosnippet>923</a>        <span class="kw">for </span>message <span class="kw">in </span><span class="kw">crate</span>::netlink::messages(<span class="kw-2">&amp;</span><span class="self">self</span>.receive) {
-<a href=#924 id=924 data-nosnippet>924</a>            <span class="kw">if </span>message.kind != (NFNL_SUBSYS_NFTABLES &lt;&lt; <span class="number">8</span>) | NFT_MSG_DELTABLE
-<a href=#925 id=925 data-nosnippet>925</a>                || message.body.first() != <span class="prelude-val">Some</span>(<span class="kw-2">&amp;</span>NFPROTO_INET)
-<a href=#926 id=926 data-nosnippet>926</a>            {
-<a href=#927 id=927 data-nosnippet>927</a>                <span class="kw">continue</span>;
-<a href=#928 id=928 data-nosnippet>928</a>            }
-<a href=#929 id=929 data-nosnippet>929</a>            <span class="kw">let </span>body = message
-<a href=#930 id=930 data-nosnippet>930</a>                .body
-<a href=#931 id=931 data-nosnippet>931</a>                .get(<span class="kw">crate</span>::netlink::NFGENMSG_LEN..)
-<a href=#932 id=932 data-nosnippet>932</a>                .unwrap_or_default();
-<a href=#933 id=933 data-nosnippet>933</a>            <span class="kw">let </span>ours = <span class="kw">crate</span>::netlink::attributes(body).any(|(kind, value)| {
-<a href=#934 id=934 data-nosnippet>934</a>                <span class="kw">let </span>value = value.strip_suffix(<span class="kw-2">&amp;</span>[<span class="number">0</span>]).unwrap_or(value);
-<a href=#935 id=935 data-nosnippet>935</a>                kind == NFTA_TABLE_NAME &amp;&amp; names.iter().any(|name| value == name.as_bytes())
-<a href=#936 id=936 data-nosnippet>936</a>            });
-<a href=#937 id=937 data-nosnippet>937</a>            deleted = deleted.saturating_add(usize::from(ours));
-<a href=#938 id=938 data-nosnippet>938</a>        }
-<a href=#939 id=939 data-nosnippet>939</a>        <span class="prelude-val">Ok</span>(<span class="prelude-val">Some</span>(deleted))
-<a href=#940 id=940 data-nosnippet>940</a>    }
-<a href=#941 id=941 data-nosnippet>941</a>}
-<a href=#942 id=942 data-nosnippet>942</a>
-<a href=#943 id=943 data-nosnippet>943</a><span class="kw">impl </span>std::os::fd::AsFd <span class="kw">for </span>Monitor {
-<a href=#944 id=944 data-nosnippet>944</a>    <span class="kw">fn </span>as_fd(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; std::os::fd::BorrowedFd&lt;<span class="lifetime">'_</span>&gt; {
-<a href=#945 id=945 data-nosnippet>945</a>        <span class="self">self</span>.socket.as_fd()
+<a href=#742 id=742 data-nosnippet>742</a><span class="doccomment">/// The nftables changes of the namespace it was opened in, as the kernel announces them (the `NFNLGRP_NFTABLES`
+<a href=#743 id=743 data-nosnippet>743</a>/// multicast group): for noticing at once that a table was deleted, without asking again and again.
+<a href=#744 id=744 data-nosnippet>744</a></span><span class="attr">#[derive(Debug)]
+<a href=#745 id=745 data-nosnippet>745</a></span><span class="kw">pub struct </span>Monitor {
+<a href=#746 id=746 data-nosnippet>746</a>    socket: netlink_sys::Socket,
+<a href=#747 id=747 data-nosnippet>747</a>    receive: Vec&lt;u8&gt;,
+<a href=#748 id=748 data-nosnippet>748</a>}
+<a href=#749 id=749 data-nosnippet>749</a>
+<a href=#750 id=750 data-nosnippet>750</a><span class="kw">const </span>NFNLGRP_NFTABLES: u32 = <span class="number">7</span>;
+<a href=#751 id=751 data-nosnippet>751</a>
+<a href=#752 id=752 data-nosnippet>752</a><span class="kw">impl </span>Monitor {
+<a href=#753 id=753 data-nosnippet>753</a>    <span class="kw">pub fn </span>open() -&gt; std::io::Result&lt;<span class="self">Self</span>&gt; {
+<a href=#754 id=754 data-nosnippet>754</a>        <span class="kw">let </span><span class="kw-2">mut </span>socket = netlink_sys::Socket::new(netlink_sys::protocols::NETLINK_NETFILTER)<span class="question-mark">?</span>;
+<a href=#755 id=755 data-nosnippet>755</a>        socket.bind_auto()<span class="question-mark">?</span>;
+<a href=#756 id=756 data-nosnippet>756</a>        socket.add_membership(NFNLGRP_NFTABLES)<span class="question-mark">?</span>;
+<a href=#757 id=757 data-nosnippet>757</a>        <span class="prelude-val">Ok</span>(<span class="self">Self </span>{
+<a href=#758 id=758 data-nosnippet>758</a>            socket,
+<a href=#759 id=759 data-nosnippet>759</a>            receive: Vec::with_capacity(<span class="number">1 </span>&lt;&lt; <span class="number">16</span>),
+<a href=#760 id=760 data-nosnippet>760</a>        })
+<a href=#761 id=761 data-nosnippet>761</a>    }
+<a href=#762 id=762 data-nosnippet>762</a>
+<a href=#763 id=763 data-nosnippet>763</a>    <span class="doccomment">/// Reads what the kernel announced; whether any of the tables `names` was deleted, or may have been.
+<a href=#764 id=764 data-nosnippet>764</a>    </span><span class="kw">pub fn </span>deleted_any(<span class="kw-2">&amp;mut </span><span class="self">self</span>, names: <span class="kw-2">&amp;</span>[<span class="kw-2">&amp;</span>str]) -&gt; std::io::Result&lt;bool&gt; {
+<a href=#765 id=765 data-nosnippet>765</a>        <span class="prelude-val">Ok</span>(<span class="self">self</span>.deletions(names)<span class="question-mark">? </span>!= <span class="prelude-val">Some</span>(<span class="number">0</span>))
+<a href=#766 id=766 data-nosnippet>766</a>    }
+<a href=#767 id=767 data-nosnippet>767</a>
+<a href=#768 id=768 data-nosnippet>768</a>    <span class="doccomment">/// Reads what the kernel announced: how many deletions of the `inet` tables `names`. None when announcements were lost,
+<a href=#769 id=769 data-nosnippet>769</a>    /// the receive buffer having overflowed.
+<a href=#770 id=770 data-nosnippet>770</a>    </span><span class="kw">pub fn </span>deletions(<span class="kw-2">&amp;mut </span><span class="self">self</span>, names: <span class="kw-2">&amp;</span>[<span class="kw-2">&amp;</span>str]) -&gt; std::io::Result&lt;<span class="prelude-ty">Option</span>&lt;usize&gt;&gt; {
+<a href=#771 id=771 data-nosnippet>771</a>        <span class="self">self</span>.receive.clear();
+<a href=#772 id=772 data-nosnippet>772</a>        <span class="kw">match </span><span class="self">self</span>.socket.recv(<span class="kw-2">&amp;mut </span><span class="self">self</span>.receive, <span class="number">0</span>) {
+<a href=#773 id=773 data-nosnippet>773</a>            <span class="prelude-val">Err</span>(error) <span class="kw">if </span>error.raw_os_error() == <span class="prelude-val">Some</span>(ENOBUFS) =&gt; {
+<a href=#774 id=774 data-nosnippet>774</a>                <span class="comment">// This socket would lose more, without another error, until its buffer is empty. A new one gets
+<a href=#775 id=775 data-nosnippet>775</a>                // whatever is announced from here on.
+<a href=#776 id=776 data-nosnippet>776</a>                </span><span class="kw-2">*</span><span class="self">self </span>= <span class="self">Self</span>::open()<span class="question-mark">?</span>;
+<a href=#777 id=777 data-nosnippet>777</a>                <span class="kw">return </span><span class="prelude-val">Ok</span>(<span class="prelude-val">None</span>);
+<a href=#778 id=778 data-nosnippet>778</a>            }
+<a href=#779 id=779 data-nosnippet>779</a>            received =&gt; received<span class="question-mark">?</span>,
+<a href=#780 id=780 data-nosnippet>780</a>        };
+<a href=#781 id=781 data-nosnippet>781</a>        <span class="kw">let </span><span class="kw-2">mut </span>deleted: usize = <span class="number">0</span>;
+<a href=#782 id=782 data-nosnippet>782</a>        <span class="kw">for </span>message <span class="kw">in </span><span class="kw">crate</span>::netlink::messages(<span class="kw-2">&amp;</span><span class="self">self</span>.receive) {
+<a href=#783 id=783 data-nosnippet>783</a>            <span class="kw">if </span>message.kind != (NFNL_SUBSYS_NFTABLES &lt;&lt; <span class="number">8</span>) | NFT_MSG_DELTABLE
+<a href=#784 id=784 data-nosnippet>784</a>                || message.body.first() != <span class="prelude-val">Some</span>(<span class="kw-2">&amp;</span>NFPROTO_INET)
+<a href=#785 id=785 data-nosnippet>785</a>            {
+<a href=#786 id=786 data-nosnippet>786</a>                <span class="kw">continue</span>;
+<a href=#787 id=787 data-nosnippet>787</a>            }
+<a href=#788 id=788 data-nosnippet>788</a>            <span class="kw">let </span>body = message
+<a href=#789 id=789 data-nosnippet>789</a>                .body
+<a href=#790 id=790 data-nosnippet>790</a>                .get(<span class="kw">crate</span>::netlink::NFGENMSG_LEN..)
+<a href=#791 id=791 data-nosnippet>791</a>                .unwrap_or_default();
+<a href=#792 id=792 data-nosnippet>792</a>            <span class="kw">let </span>ours = <span class="kw">crate</span>::netlink::attributes(body).any(|(kind, value)| {
+<a href=#793 id=793 data-nosnippet>793</a>                <span class="kw">let </span>value = value.strip_suffix(<span class="kw-2">&amp;</span>[<span class="number">0</span>]).unwrap_or(value);
+<a href=#794 id=794 data-nosnippet>794</a>                kind == NFTA_TABLE_NAME &amp;&amp; names.iter().any(|name| value == name.as_bytes())
+<a href=#795 id=795 data-nosnippet>795</a>            });
+<a href=#796 id=796 data-nosnippet>796</a>            deleted = deleted.saturating_add(usize::from(ours));
+<a href=#797 id=797 data-nosnippet>797</a>        }
+<a href=#798 id=798 data-nosnippet>798</a>        <span class="prelude-val">Ok</span>(<span class="prelude-val">Some</span>(deleted))
+<a href=#799 id=799 data-nosnippet>799</a>    }
+<a href=#800 id=800 data-nosnippet>800</a>}
+<a href=#801 id=801 data-nosnippet>801</a>
+<a href=#802 id=802 data-nosnippet>802</a><span class="kw">impl </span>std::os::fd::AsFd <span class="kw">for </span>Monitor {
+<a href=#803 id=803 data-nosnippet>803</a>    <span class="kw">fn </span>as_fd(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; std::os::fd::BorrowedFd&lt;<span class="lifetime">'_</span>&gt; {
+<a href=#804 id=804 data-nosnippet>804</a>        <span class="self">self</span>.socket.as_fd()
+<a href=#805 id=805 data-nosnippet>805</a>    }
+<a href=#806 id=806 data-nosnippet>806</a>}
+<a href=#807 id=807 data-nosnippet>807</a>
+<a href=#808 id=808 data-nosnippet>808</a><span class="attr">#[cfg(test)]
+<a href=#809 id=809 data-nosnippet>809</a></span><span class="kw">mod </span>tests {
+<a href=#810 id=810 data-nosnippet>810</a>    <span class="kw">use super</span>::<span class="kw-2">*</span>;
+<a href=#811 id=811 data-nosnippet>811</a>    <span class="kw">use </span><span class="kw">crate</span>::netlink::{NFGENMSG_LEN, attributes, messages};
+<a href=#812 id=812 data-nosnippet>812</a>
+<a href=#813 id=813 data-nosnippet>813</a>    <span class="kw">fn </span>kinds(writer: <span class="kw-2">&amp;</span>Writer) -&gt; Vec&lt;(u16, u32)&gt; {
+<a href=#814 id=814 data-nosnippet>814</a>        messages(writer.bytes())
+<a href=#815 id=815 data-nosnippet>815</a>            .map(|message| (message.kind, message.sequence))
+<a href=#816 id=816 data-nosnippet>816</a>            .collect()
+<a href=#817 id=817 data-nosnippet>817</a>    }
+<a href=#818 id=818 data-nosnippet>818</a>
+<a href=#819 id=819 data-nosnippet>819</a>    <span class="attr">#[test]
+<a href=#820 id=820 data-nosnippet>820</a>    </span><span class="kw">fn </span>install_replaces_the_table_in_one_batch() {
+<a href=#821 id=821 data-nosnippet>821</a>        <span class="kw">let </span><span class="kw-2">mut </span>writer = Writer::new();
+<a href=#822 id=822 data-nosnippet>822</a>        <span class="kw">let </span>batch = encode_install(<span class="kw-2">&amp;mut </span>writer, <span class="kw-2">&amp;</span>Table::default(), <span class="number">100</span>);
+<a href=#823 id=823 data-nosnippet>823</a>        <span class="kw">let </span>nft = |kind: u16| (NFNL_SUBSYS_NFTABLES &lt;&lt; <span class="number">8</span>) | kind;
+<a href=#824 id=824 data-nosnippet>824</a>        <span class="macro">assert_eq!</span>(
+<a href=#825 id=825 data-nosnippet>825</a>            kinds(<span class="kw-2">&amp;</span>writer),
+<a href=#826 id=826 data-nosnippet>826</a>            <span class="macro">vec!</span>[
+<a href=#827 id=827 data-nosnippet>827</a>                (NFNL_MSG_BATCH_BEGIN, <span class="number">100</span>),
+<a href=#828 id=828 data-nosnippet>828</a>                (nft(NFT_MSG_NEWTABLE), <span class="number">101</span>),
+<a href=#829 id=829 data-nosnippet>829</a>                (nft(NFT_MSG_DELTABLE), <span class="number">102</span>),
+<a href=#830 id=830 data-nosnippet>830</a>                (nft(NFT_MSG_NEWTABLE), <span class="number">103</span>),
+<a href=#831 id=831 data-nosnippet>831</a>                (nft(NFT_MSG_NEWCHAIN), <span class="number">104</span>),
+<a href=#832 id=832 data-nosnippet>832</a>                (nft(NFT_MSG_NEWRULE), <span class="number">105</span>),
+<a href=#833 id=833 data-nosnippet>833</a>                <span class="comment">// The packets of connections waiting for their names.
+<a href=#834 id=834 data-nosnippet>834</a>                </span>(nft(NFT_MSG_NEWRULE), <span class="number">106</span>),
+<a href=#835 id=835 data-nosnippet>835</a>                (nft(NFT_MSG_NEWRULE), <span class="number">107</span>),
+<a href=#836 id=836 data-nosnippet>836</a>                (nft(NFT_MSG_NEWRULE), <span class="number">108</span>),
+<a href=#837 id=837 data-nosnippet>837</a>                (NFNL_MSG_BATCH_END, <span class="number">109</span>),
+<a href=#838 id=838 data-nosnippet>838</a>            ]
+<a href=#839 id=839 data-nosnippet>839</a>        );
+<a href=#840 id=840 data-nosnippet>840</a>        <span class="macro">assert_eq!</span>(
+<a href=#841 id=841 data-nosnippet>841</a>            batch,
+<a href=#842 id=842 data-nosnippet>842</a>            Batch {
+<a href=#843 id=843 data-nosnippet>843</a>                first: <span class="number">101</span>,
+<a href=#844 id=844 data-nosnippet>844</a>                last: <span class="number">108</span>,
+<a href=#845 id=845 data-nosnippet>845</a>                next: <span class="number">110
+<a href=#846 id=846 data-nosnippet>846</a>            </span>}
+<a href=#847 id=847 data-nosnippet>847</a>        );
+<a href=#848 id=848 data-nosnippet>848</a>    }
+<a href=#849 id=849 data-nosnippet>849</a>
+<a href=#850 id=850 data-nosnippet>850</a>    <span class="attr">#[test]
+<a href=#851 id=851 data-nosnippet>851</a>    </span><span class="kw">fn </span>rules_name_their_table_and_chain() {
+<a href=#852 id=852 data-nosnippet>852</a>        <span class="kw">let </span><span class="kw-2">mut </span>writer = Writer::new();
+<a href=#853 id=853 data-nosnippet>853</a>        encode_install(<span class="kw-2">&amp;mut </span>writer, <span class="kw-2">&amp;</span>Table::default(), <span class="number">0</span>);
+<a href=#854 id=854 data-nosnippet>854</a>        <span class="kw">let </span>rule = messages(writer.bytes())
+<a href=#855 id=855 data-nosnippet>855</a>            .find(|m| m.kind == (NFNL_SUBSYS_NFTABLES &lt;&lt; <span class="number">8</span>) | NFT_MSG_NEWRULE)
+<a href=#856 id=856 data-nosnippet>856</a>            .unwrap();
+<a href=#857 id=857 data-nosnippet>857</a>        <span class="kw">let </span>attrs: Vec&lt;<span class="kw">_</span>&gt; = attributes(<span class="kw-2">&amp;</span>rule.body[NFGENMSG_LEN..]).collect();
+<a href=#858 id=858 data-nosnippet>858</a>        <span class="macro">assert_eq!</span>(attrs[<span class="number">0</span>], (NFTA_RULE_TABLE, <span class="kw-2">&amp;</span><span class="string">b"snitchhiker\0"</span>[..]));
+<a href=#859 id=859 data-nosnippet>859</a>        <span class="macro">assert_eq!</span>(attrs[<span class="number">1</span>], (NFTA_RULE_CHAIN, <span class="kw-2">&amp;</span><span class="string">b"output\0"</span>[..]));
+<a href=#860 id=860 data-nosnippet>860</a>        <span class="kw">let </span>names: Vec&lt;<span class="kw">_</span>&gt; = attributes(attrs[<span class="number">2</span>].<span class="number">1</span>)
+<a href=#861 id=861 data-nosnippet>861</a>            .map(|(<span class="kw">_</span>, expression)| attributes(expression).next().unwrap().<span class="number">1</span>)
+<a href=#862 id=862 data-nosnippet>862</a>            .collect();
+<a href=#863 id=863 data-nosnippet>863</a>        <span class="macro">assert_eq!</span>(
+<a href=#864 id=864 data-nosnippet>864</a>            names,
+<a href=#865 id=865 data-nosnippet>865</a>            <span class="macro">vec!</span>[<span class="kw-2">&amp;</span><span class="string">b"meta\0"</span>[..], <span class="string">b"bitwise\0"</span>, <span class="string">b"cmp\0"</span>, <span class="string">b"immediate\0"</span>]
+<a href=#866 id=866 data-nosnippet>866</a>        );
+<a href=#867 id=867 data-nosnippet>867</a>    }
+<a href=#868 id=868 data-nosnippet>868</a>
+<a href=#869 id=869 data-nosnippet>869</a>    <span class="attr">#[test]
+<a href=#870 id=870 data-nosnippet>870</a>    </span><span class="kw">fn </span>the_system_table_has_three_chains_and_a_rule_each() {
+<a href=#871 id=871 data-nosnippet>871</a>        <span class="kw">let </span><span class="kw-2">mut </span>writer = Writer::new();
+<a href=#872 id=872 data-nosnippet>872</a>        <span class="kw">let </span>rule = |chain, target| SystemRule {
+<a href=#873 id=873 data-nosnippet>873</a>            chain,
+<a href=#874 id=874 data-nosnippet>874</a>            protocol: <span class="prelude-val">Some</span>(IPPROTO_TCP),
+<a href=#875 id=875 data-nosnippet>875</a>            source: <span class="prelude-val">Some</span>(Prefix {
+<a href=#876 id=876 data-nosnippet>876</a>                address: <span class="macro">vec!</span>[<span class="number">10</span>, <span class="number">1</span>, <span class="number">2</span>, <span class="number">3</span>],
+<a href=#877 id=877 data-nosnippet>877</a>                length: <span class="number">8</span>,
+<a href=#878 id=878 data-nosnippet>878</a>            }),
+<a href=#879 id=879 data-nosnippet>879</a>            destination: <span class="prelude-val">None</span>,
+<a href=#880 id=880 data-nosnippet>880</a>            source_ports: <span class="prelude-val">None</span>,
+<a href=#881 id=881 data-nosnippet>881</a>            destination_ports: <span class="prelude-val">Some</span>((<span class="number">8000</span>, <span class="number">8999</span>)),
+<a href=#882 id=882 data-nosnippet>882</a>            in_interface: <span class="prelude-val">Some</span>(Interface {
+<a href=#883 id=883 data-nosnippet>883</a>                name: <span class="string">"eth"</span>.to_owned(),
+<a href=#884 id=884 data-nosnippet>884</a>                prefix: <span class="bool-val">true</span>,
+<a href=#885 id=885 data-nosnippet>885</a>            }),
+<a href=#886 id=886 data-nosnippet>886</a>            out_interface: <span class="prelude-val">None</span>,
+<a href=#887 id=887 data-nosnippet>887</a>            ct_state: <span class="number">0</span>,
+<a href=#888 id=888 data-nosnippet>888</a>            icmp_type: <span class="prelude-val">None</span>,
+<a href=#889 id=889 data-nosnippet>889</a>            target,
+<a href=#890 id=890 data-nosnippet>890</a>        };
+<a href=#891 id=891 data-nosnippet>891</a>        <span class="kw">let </span>table = SystemTable {
+<a href=#892 id=892 data-nosnippet>892</a>            name: <span class="string">"snitchhiker_system"</span>.to_owned(),
+<a href=#893 id=893 data-nosnippet>893</a>            input_drop: <span class="bool-val">true</span>,
+<a href=#894 id=894 data-nosnippet>894</a>            forward_drop: <span class="bool-val">false</span>,
+<a href=#895 id=895 data-nosnippet>895</a>            rules: <span class="macro">vec!</span>[
+<a href=#896 id=896 data-nosnippet>896</a>                rule(SystemChain::Input, SystemTarget::Reject),
+<a href=#897 id=897 data-nosnippet>897</a>                rule(SystemChain::Output, SystemTarget::Log(<span class="string">"x "</span>.to_owned())),
+<a href=#898 id=898 data-nosnippet>898</a>            ],
+<a href=#899 id=899 data-nosnippet>899</a>        };
+<a href=#900 id=900 data-nosnippet>900</a>        <span class="kw">let </span>batch = encode_system(<span class="kw-2">&amp;mut </span>writer, <span class="kw-2">&amp;</span>table, <span class="number">0</span>);
+<a href=#901 id=901 data-nosnippet>901</a>        <span class="macro">assert_eq!</span>(kinds(<span class="kw-2">&amp;</span>writer).len(), <span class="number">1 </span>+ <span class="number">3 </span>+ <span class="number">3 </span>+ <span class="number">2 </span>+ <span class="number">1</span>);
+<a href=#902 id=902 data-nosnippet>902</a>        <span class="macro">assert_eq!</span>((batch.first, batch.last), (<span class="number">1</span>, <span class="number">8</span>));
+<a href=#903 id=903 data-nosnippet>903</a>        <span class="kw">let </span>rule = messages(writer.bytes())
+<a href=#904 id=904 data-nosnippet>904</a>            .find(|m| m.kind == (NFNL_SUBSYS_NFTABLES &lt;&lt; <span class="number">8</span>) | NFT_MSG_NEWRULE)
+<a href=#905 id=905 data-nosnippet>905</a>            .unwrap();
+<a href=#906 id=906 data-nosnippet>906</a>        <span class="kw">let </span>attrs: Vec&lt;<span class="kw">_</span>&gt; = attributes(<span class="kw-2">&amp;</span>rule.body[NFGENMSG_LEN..]).collect();
+<a href=#907 id=907 data-nosnippet>907</a>        <span class="kw">let </span>names: Vec&lt;<span class="kw">_</span>&gt; = attributes(attrs[<span class="number">2</span>].<span class="number">1</span>)
+<a href=#908 id=908 data-nosnippet>908</a>            .map(|(<span class="kw">_</span>, expression)| attributes(expression).next().unwrap().<span class="number">1</span>)
+<a href=#909 id=909 data-nosnippet>909</a>            .collect();
+<a href=#910 id=910 data-nosnippet>910</a>        <span class="comment">// Family, interface prefix, network, protocol, a port range, reject.
+<a href=#911 id=911 data-nosnippet>911</a>        </span><span class="macro">assert_eq!</span>(
+<a href=#912 id=912 data-nosnippet>912</a>            names,
+<a href=#913 id=913 data-nosnippet>913</a>            <span class="macro">vec!</span>[
+<a href=#914 id=914 data-nosnippet>914</a>                <span class="kw-2">&amp;</span><span class="string">b"meta\0"</span>[..],
+<a href=#915 id=915 data-nosnippet>915</a>                <span class="string">b"cmp\0"</span>,
+<a href=#916 id=916 data-nosnippet>916</a>                <span class="string">b"meta\0"</span>,
+<a href=#917 id=917 data-nosnippet>917</a>                <span class="string">b"cmp\0"</span>,
+<a href=#918 id=918 data-nosnippet>918</a>                <span class="string">b"payload\0"</span>,
+<a href=#919 id=919 data-nosnippet>919</a>                <span class="string">b"bitwise\0"</span>,
+<a href=#920 id=920 data-nosnippet>920</a>                <span class="string">b"cmp\0"</span>,
+<a href=#921 id=921 data-nosnippet>921</a>                <span class="string">b"meta\0"</span>,
+<a href=#922 id=922 data-nosnippet>922</a>                <span class="string">b"cmp\0"</span>,
+<a href=#923 id=923 data-nosnippet>923</a>                <span class="string">b"payload\0"</span>,
+<a href=#924 id=924 data-nosnippet>924</a>                <span class="string">b"cmp\0"</span>,
+<a href=#925 id=925 data-nosnippet>925</a>                <span class="string">b"cmp\0"</span>,
+<a href=#926 id=926 data-nosnippet>926</a>                <span class="string">b"reject\0"</span>,
+<a href=#927 id=927 data-nosnippet>927</a>            ]
+<a href=#928 id=928 data-nosnippet>928</a>        );
+<a href=#929 id=929 data-nosnippet>929</a>    }
+<a href=#930 id=930 data-nosnippet>930</a>
+<a href=#931 id=931 data-nosnippet>931</a>    <span class="attr">#[test]
+<a href=#932 id=932 data-nosnippet>932</a>    </span><span class="kw">fn </span>prefixes_mask_their_address() {
+<a href=#933 id=933 data-nosnippet>933</a>        <span class="kw">let </span>prefix = Prefix {
+<a href=#934 id=934 data-nosnippet>934</a>            address: <span class="macro">vec!</span>[<span class="number">10</span>, <span class="number">1</span>, <span class="number">2</span>, <span class="number">3</span>],
+<a href=#935 id=935 data-nosnippet>935</a>            length: <span class="number">12</span>,
+<a href=#936 id=936 data-nosnippet>936</a>        };
+<a href=#937 id=937 data-nosnippet>937</a>        <span class="macro">assert_eq!</span>(prefix.masked(), (<span class="macro">vec!</span>[<span class="number">255</span>, <span class="number">240</span>, <span class="number">0</span>, <span class="number">0</span>], <span class="macro">vec!</span>[<span class="number">10</span>, <span class="number">0</span>, <span class="number">0</span>, <span class="number">0</span>]));
+<a href=#938 id=938 data-nosnippet>938</a>    }
+<a href=#939 id=939 data-nosnippet>939</a>
+<a href=#940 id=940 data-nosnippet>940</a>    <span class="attr">#[test]
+<a href=#941 id=941 data-nosnippet>941</a>    </span><span class="kw">fn </span>remove_never_fails_on_a_missing_table() {
+<a href=#942 id=942 data-nosnippet>942</a>        <span class="kw">let </span><span class="kw-2">mut </span>writer = Writer::new();
+<a href=#943 id=943 data-nosnippet>943</a>        <span class="kw">let </span>batch = encode_remove(<span class="kw-2">&amp;mut </span>writer, <span class="string">"snitchhiker"</span>, <span class="number">5</span>);
+<a href=#944 id=944 data-nosnippet>944</a>        <span class="macro">assert_eq!</span>(kinds(<span class="kw-2">&amp;</span>writer).len(), <span class="number">4</span>);
+<a href=#945 id=945 data-nosnippet>945</a>        <span class="macro">assert_eq!</span>((batch.first, batch.last), (<span class="number">6</span>, <span class="number">7</span>));
 <a href=#946 id=946 data-nosnippet>946</a>    }
 <a href=#947 id=947 data-nosnippet>947</a>}
 </code></pre></div></section></main></body></html>
