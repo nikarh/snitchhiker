@@ -543,7 +543,8 @@ fn exit(name: &str, outcome: Result<(), String>) -> ExitCode {
     }
 }
 
-/// The helpers the desktop scripts use in a session (`--seed`, `--drag`, `--tray`, `--click`, `--agent`).
+/// The helpers the desktop scripts use in a session (`--seed`, `--drag`, `--tray`, `--click`,
+/// `--hold-pointer`, `--agent`).
 fn helper(args: &[String]) -> Option<ExitCode> {
     let flag = args.get(1).map(String::as_str)?;
     let number = |i: usize| args.get(i).and_then(|a| a.parse::<u32>().ok());
@@ -560,6 +561,7 @@ fn helper(args: &[String]) -> Option<ExitCode> {
             let (x1, y1, x2, y2) = (number(2)?, number(3)?, number(4)?, number(5)?);
             Some(exit("drag", pointer::drag(x1, y1, x2, y2)))
         }
+        "--hold-pointer" => Some(exit("hold-pointer", pointer::hold())),
         "--tray" => Some(exit("tray", tray::serve(args.get(2)?))),
         "--agent" => Some(exit("agent", agents::agent(args.get(2)?, args.get(3)?))),
         "--scroll" => {
