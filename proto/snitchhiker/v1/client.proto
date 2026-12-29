@@ -888,7 +888,8 @@ message Alert {
   uint64 id = 1;
   uint64 time_ms = 2;
   // What raised it: crashed, dropped_events, queue_overflow, queue_lost and queue_back (the queue inside a network
-  // namespace), table_removed, container_net_admin, rule_files, dangerous_action, alert_rule.
+  // namespace), table_removed, container_net_admin, rule_files, dangerous_action, envelope, pairing, alert_rule. Newer
+  // nodes may have others.
   string kind = 3;
   string title = 4;
   string body = 5;

@@ -12,7 +12,8 @@
 //! packets by the exact (namespace, flow) of the attribution programs, as on the host. A helper's connections for a
 //! managed namespace are let through by the host's layer, which would otherwise decide them a second time with less
 //! to go on. The namespace is let go when it ends (the daemon's sockets would otherwise keep it alive). Its table is
-//! watched: something in there with `CAP_NET_ADMIN` deleting it gets it put back, and an alert.
+//! watched: something in there with `CAP_NET_ADMIN` deleting it gets it put back, and an alert. A queue that fails is set
+//! up again, with an alert; meanwhile the host decides a container's connections, and a named namespace's pass.
 
 use std::collections::HashMap;
 use std::os::fd::{AsFd as _, OwnedFd};
